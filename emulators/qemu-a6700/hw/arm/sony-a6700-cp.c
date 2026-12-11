@@ -679,6 +679,7 @@ typedef struct SonyA6700CpState {
     QEMUTimer *standin_wake_hold;  /* E9813: 1 ms doorbell hold timer */
     uint32_t standin_wake_ms2;     /* E9817 standin-wake-cmd2: second fire time (guest ms after init), 0 = off */
     bool standin_wake_fired2;      /* E9817: one-shot latch for the second fire */
+    bool standin_wake_rewind;      /* E9821 standin-wake-rewind: rewind the display descriptor index to 2 at the second fire */
     const char *standin_wake_tag;  /* E9817: log tag of the current fire ("E9815"/"E9817"), NULL = E9815 */
     uint32_t cp_cores;
     A6700Timebase tb;        /* M1 lockstep time base, off by default */
@@ -6069,6 +6070,17 @@ static void cp_standin_wake_fire2(void *opaque)
                      MEMTXATTRS_UNSPECIFIED, &one, sizeof(one), true);
     address_space_rw(&address_space_memory, 0x01A17847,
                      MEMTXATTRS_UNSPECIFIED, &one, sizeof(one), true);
+    if (s->standin_wake_rewind) {
+        /* E9821 (E9820 decode [O]): the wake-slot handler 0x731F68 writes
+         * the display descriptor index [0x016EFDDB] 2 -> 3 (0x731F7A) after
+         * its first wake, so CA id-1 routes to the default handler 0x730D80
+         * afterwards.  Restore the row the wake family lives in (row 2). */
+        uint8_t ddb = 2;
+        address_space_rw(&address_space_memory, 0x016EFDDB,
+                         MEMTXATTRS_UNSPECIFIED, &ddb, sizeof(ddb), true);
+        error_printf("a6700-cp: standin-wake-rewind [STAND-IN, E9821]: "
+                     "descriptor index 0x016EFDDB rewound to 2\n");
+    }
     error_printf("a6700-cp: standin-wake-cmd2 [STAND-IN, E9817]: guard "
                  "0x01A17846/0x01A17847 re-armed to 1 (the B7 receiver "
                  "0x731962 success shape, E9816 decode), firing the "
@@ -7548,6 +7560,16 @@ static void cp_set_standin_wake(Object *obj, Visitor *v, const char *name,
     SONY_A6700_CP_MACHINE(obj)->standin_wake_ms = value;
 }
 
+static bool cp_get_standin_wake_rewind(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->standin_wake_rewind;
+}
+
+static void cp_set_standin_wake_rewind(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_rewind = value;
+}
+
 static void cp_get_standin_wake_ms2(Object *obj, Visitor *v, const char *name,
                                     void *opaque, Error **errp)
 {
@@ -8013,6 +8035,7 @@ static void sony_a6700_cp_instance_init(Object *obj)
     /* E9813 STAND-IN, default off (0 ms); no preset or rung sets it. */
     SONY_A6700_CP_MACHINE(obj)->standin_wake_ms = 0;
     SONY_A6700_CP_MACHINE(obj)->standin_wake_ms2 = 0;   /* E9817: second fire, default off */
+    SONY_A6700_CP_MACHINE(obj)->standin_wake_rewind = false;   /* E9821: default off */
     SONY_A6700_CP_MACHINE(obj)->standin_wake_slot_pa = 0;   /* E9815: 0 = compute from the live tail */
     SONY_A6700_CP_MACHINE(obj)->standin_wake_body_off = 0x1E000;
     SONY_A6700_CP_MACHINE(obj)->standin_wake_bell_ch = 0;
@@ -8503,6 +8526,15 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "wake; the producer is proven absent in this generation "
                                           "(E9812). Message format [O], trigger/timing [A]; a rung "
                                           "saved with it on is stand-in lineage (default: 0 = off)");
+    object_class_property_add_bool(oc, "standin-wake-rewind", cp_get_standin_wake_rewind,
+                                   cp_set_standin_wake_rewind);
+    object_class_property_set_description(oc, "standin-wake-rewind",
+                                          "[stand-in] E9821: OPT-IN, NOT A HARDWARE MODEL. With "
+                                          "standin-wake-cmd2, also rewinds the display descriptor "
+                                          "index [0x016EFDDB] to 2 at the second fire (the wake "
+                                          "handler 0x731F68 advances it to 3 after the first wake, "
+                                          "E9820), so the second id-1 command reaches the wake slot. "
+                                          "Stand-in rung lineage.");
     object_class_property_add(oc, "standin-wake-cmd2", "uint32",
                               cp_get_standin_wake_ms2,
                               cp_set_standin_wake_ms2, NULL, NULL);
