@@ -94,6 +94,10 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
   first-lap head (E9320 head-index offset).
 - Write the expected next row (pid, length, w1, sender) into the record before the run, then
   compare it with the receipt.
+- Time-base models (timer, sync, V-period): before the first run, read how the firmware computes the value
+  it writes (for a timer: `latch + k * interval`, a compare value, not a delay) and which period it expects
+  (the timing records in rung RAM, `a6700_ram --words`), and take both from there. A contract error in either
+  only shows in the firmware's reaction and costs whole runs (F-196, E9767: `cp-camv-sync` needed three runs).
 
 ## 4. Reverse-engineering workflow and 5. Evidence and map discipline
 
