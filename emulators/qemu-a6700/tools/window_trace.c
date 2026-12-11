@@ -31,6 +31,16 @@
  *   edges=on|off       indirect edges (default on)
  *   mem=on|off         memory callbacks (lastw, rbw, mmio, gic, watch; default on)
  *   lastw=LO-HI|off    last-writer range, hex guest virtual addresses (default 0-10000000 for cp, off for ap)
+ *   lastw_phys=LO-HI   like lastw=, but the range is a PHYSICAL address range and the table is keyed by
+ *                      the physical RAM address of each access (qemu_plugin_hwaddr_phys_addr). This is
+ *                      the way to cover AP kernel and av-cam.bin stores (side=ap, F-204), whose virtual
+ *                      addresses are far too sparse for the shadow pages. lastw.bin / rbw.bin "addr"
+ *                      is then a physical address; meta.json lastw.phys says so. Mutually exclusive
+ *                      with lastw=
+ *   writers=on|off     also write writers.bin: per lastw word up to 8 distinct writers (pc, size, byte
+ *                      offset, count, first/last icount, last value), so the writers of the two halves
+ *                      of one word and of byte fields are told apart without a watch range (F-208,
+ *                      F-198). Default off; lastw.bin is unchanged. writers_cap=N words (default 2000000)
  *   lastw_max_mb=N     shadow memory cap; pages beyond it are counted in meta "lastw_pages_dropped"
  *                      (default 2048)
  *   rbw=on|off         read-before-write table (default on; needs lastw)
@@ -187,6 +197,15 @@ typedef struct Word {
     uint64_t last_pc, last_val, last_ic, first_pc, first_ic;
     uint32_t count; uint8_t last_size, last_off;
 } Word;
+/* Distinct writers of one word (writers=on, F-208): at most WSET_MAX, then counted as overflow. */
+#define WSET_MAX 8
+typedef struct __attribute__((packed)) {
+    uint64_t addr, pc, last_val, first_ic, last_ic;
+    uint32_t count; uint8_t size, off; uint16_t pad;
+} WriterRec;                                                    /* 48 */
+_Static_assert(sizeof(WriterRec) == 48, "WriterRec");
+typedef struct WEnt { uint64_t pc, last_val, first_ic, last_ic; uint32_t count; uint8_t size, off; } WEnt;
+typedef struct WSet { uint32_t n; WEnt e[]; } WSet;
 typedef struct RWord { uint64_t first_pc, first_ic; uint32_t count, size; } RWord;
 
 typedef struct Mmio {
@@ -201,7 +220,9 @@ static char *out_dir;
 static bool side_ap;
 static bool want_cov = true, want_edges = true, want_mem = true, want_rbw = true;
 static uint64_t lw_lo, lw_hi;      /* hi == 0: off */
-static bool lw_given;
+static bool lw_given, lw_phys, want_writers;
+static GHashTable *wsets;          /* word address -> WSet* (writers=on) */
+static uint64_t wsets_cap = 2000000, wsets_dropped, writers_overflow;
 static uint64_t lw_max_bytes = 2048ull << 20, lw_bytes, lw_pages_dropped;
 static Word **lw_pages;
 static RWord **rb_pages;
@@ -531,6 +552,32 @@ static uint32_t dev_index(const char *name)
     return dev_names->len - 1;
 }
 
+/* Caller holds the lock. Record one store to word address a (writers=on). */
+static void wset_note(uint64_t a, uint64_t pc, unsigned size, unsigned off, uint64_t val)
+{
+    WSet *w = g_hash_table_lookup(wsets, GSIZE_TO_POINTER(a));
+    if (!w) {
+        if (g_hash_table_size(wsets) >= wsets_cap) { wsets_dropped++; return; }
+        w = g_malloc0(sizeof(WSet) + sizeof(WEnt));
+        g_hash_table_insert(wsets, GSIZE_TO_POINTER(a), w);
+    }
+    for (uint32_t i = 0; i < w->n; i++) {
+        WEnt *e = &w->e[i];
+        if (e->pc == pc && e->size == size && e->off == off) {
+            e->count++;
+            e->last_ic = cur_ic;
+            e->last_val = val;
+            return;
+        }
+    }
+    if (w->n >= WSET_MAX) { writers_overflow++; return; }
+    if (w->n >= 1 && (w->n & (w->n - 1)) == 0) {      /* capacity doubles at 1, 2, 4 */
+        w = g_realloc(w, sizeof(WSet) + 2 * w->n * sizeof(WEnt));
+        g_hash_table_insert(wsets, GSIZE_TO_POINTER(a), w);
+    }
+    w->e[w->n++] = (WEnt){ pc, val, cur_ic, cur_ic, 1, (uint8_t)size, (uint8_t)off };
+}
+
 static void lastw_store(uint64_t va, uint64_t pc, uint64_t val, unsigned size)
 {
     uint64_t pg = (va - lw_lo) >> 12;
@@ -561,6 +608,7 @@ static void lastw_store(uint64_t va, uint64_t pc, uint64_t val, unsigned size)
         w->last_size = (uint8_t)(size > 4 ? 4 : size);
         w->last_off = (uint8_t)(a & 3);
         w->last_val = size > 4 ? (off < 8 ? (val >> (8 * off)) & 0xFFFFFFFFu : 0) : val;
+        if (want_writers) wset_note(a & ~3ull, pc, w->last_size, w->last_off, w->last_val);
         if (size <= 4) break;
     }
 }
@@ -650,13 +698,17 @@ static void mem_cb(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t va, v
                 if (val & (1ull << bit)) irq_event(en ? IRQ_ENABLE : IRQ_DISABLE, base + bit, pc, val);
             }
         }
-    } else if (lw_hi && va >= lw_lo && va < lw_hi) {
-        n_mem_cb_ram++;
-        if (st) {
-            if (!have_val) { val = mem_value(info); have_val = true; }
-            lastw_store(va, pc, val, size);
-        } else if (want_rbw) {
-            rbw_load(va, pc, size);
+    } else if (lw_hi) {
+        /* lastw_phys: key by the physical RAM address; otherwise by the virtual address */
+        uint64_t key = lw_phys ? (hw ? qemu_plugin_hwaddr_phys_addr(hw) : UINT64_MAX) : va;
+        if (key >= lw_lo && key < lw_hi) {
+            n_mem_cb_ram++;
+            if (st) {
+                if (!have_val) { val = mem_value(info); have_val = true; }
+                lastw_store(key, pc, val, size);
+            } else if (want_rbw) {
+                rbw_load(key, pc, size);
+            }
         }
     }
     g_mutex_unlock(&lock);
@@ -986,7 +1038,7 @@ static void json_str(GString *s, const char *v)
     g_string_append_c(s, '"');
 }
 
-typedef struct Counts { uint64_t cov, edges, lw, rbw, mmio; } Counts;
+typedef struct Counts { uint64_t cov, edges, lw, rbw, mmio, writers; } Counts;
 
 static gint cmp_proc(gconstpointer a, gconstpointer b)
 {
@@ -1007,6 +1059,10 @@ static void write_meta(const char *dir, bool complete, const Counts *c, uint64_t
     g_string_append_printf(s, "  \"lastw\": {\"lo\": %" PRIu64 ", \"hi\": %" PRIu64
                            ", \"shadow_bytes\": %" PRIu64 ", \"pages_dropped\": %" PRIu64 "},\n",
                            lw_lo, lw_hi, lw_bytes, lw_pages_dropped);
+    g_string_truncate(s, s->len - 3);                    /* "},\n" -> reopen the object */
+    g_string_append_printf(s, ", \"phys\": %s, \"writers\": %s, \"writers_words_dropped\": %" PRIu64
+                           ", \"writers_overflow\": %" PRIu64 "},\n", lw_phys ? "true" : "false",
+                           want_writers ? "true" : "false", wsets_dropped, writers_overflow);
     g_string_append_printf(s, "  \"gicc\": %s, \"gicd\": %s,\n",
                            gicc == UINT64_MAX ? "null" : g_strdup_printf("%" PRIu64, gicc),
                            gicd == UINT64_MAX ? "null" : g_strdup_printf("%" PRIu64, gicd));
@@ -1106,6 +1162,8 @@ static Counts write_tables(const char *dir)
     if (want_mem && lw_hi) {
         TableOut f = open_table(dir, "lastw.bin", "lastw", sizeof(LastwRec), 0);
         TableOut g = { NULL, NULL, NULL };
+        TableOut wf = { NULL, NULL, NULL };
+        if (want_writers) wf = open_table(dir, "writers.bin", "writers", sizeof(WriterRec), 0);
         if (want_rbw) g = open_table(dir, "rbw.bin", "rbw", sizeof(RbwRec), 0);
         for (uint64_t pg = 0; pg < lw_npages; pg++) {
             Word *w = lw_pages[pg];
@@ -1117,6 +1175,16 @@ static Counts write_tables(const char *dir)
                                    w[i].first_ic, w[i].count, w[i].last_size, w[i].last_off, 0 };
                     fwrite(&o, sizeof o, 1, f.f);
                     c.lw++;
+                    if (wf.f) {
+                        WSet *ws = g_hash_table_lookup(wsets, GSIZE_TO_POINTER(addr));
+                        for (uint32_t k = 0; ws && k < ws->n; k++) {
+                            WEnt *e = &ws->e[k];
+                            WriterRec wr = { addr, e->pc, e->last_val, e->first_ic, e->last_ic, e->count,
+                                             e->size, e->off, 0 };
+                            fwrite(&wr, sizeof wr, 1, wf.f);
+                            c.writers++;
+                        }
+                    }
                 }
                 if (r && r[i].count && g.f) {
                     uint32_t flags = (w && w[i].count ? 1u : 0u) | (r[i].size & 0xFF) << 8;
@@ -1127,6 +1195,7 @@ static Counts write_tables(const char *dir)
             }
         }
         close_table(&f, true, c.lw);
+        if (want_writers) close_table(&wf, true, c.writers);
         if (want_rbw) close_table(&g, true, c.rbw);
     }
     if (want_mem) {
@@ -1314,6 +1383,9 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         else if (!strcmp(k, "mem")) ok = on_off(v, &want_mem);
         else if (!strcmp(k, "rbw")) ok = on_off(v, &want_rbw);
         else if (!strcmp(k, "lastw")) lastw_arg = v;
+        else if (!strcmp(k, "lastw_phys")) { lastw_arg = v; lw_phys = true; }
+        else if (!strcmp(k, "writers")) ok = on_off(v, &want_writers);
+        else if (!strcmp(k, "writers_cap")) ok = parse_u64(v, &wsets_cap);
         else if (!strcmp(k, "lastw_max_mb")) {
             uint64_t mb = 0;
             ok = parse_u64(v, &mb);
@@ -1379,6 +1451,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         lw_npages = (lw_hi - lw_lo) >> 12;
         lw_pages = g_new0(Word *, lw_npages);
         rb_pages = g_new0(RWord *, lw_npages);
+    }
+    if (want_writers) {
+        if (!lw_hi) { fprintf(stderr, "window_trace: writers=on needs a lastw range\n"); return -1; }
+        wsets = g_hash_table_new(g_direct_hash, g_direct_equal);
     }
     tbs = g_hash_table_new(tbkey_hash, tbkey_eq);
     edges = g_hash_table_new(edge_hash, edge_eq);
