@@ -19,8 +19,9 @@
 # Environment:
 #   A6700_LTO=1          opt-in link-time optimisation and -O3, built in <tree>/build-lto (its own
 #                        configure; the normal build/ stays untouched). QBIN then points there.
-#   A6700_BASE_TREE      canonical base tree for the F-060 core-file check (default
-#                        ~/qemu-a6700-build/q11.1.4/qemu-11.1.4); a difference is a warning.
+#   A6700_BASE_TREE      canonical base tree for the F-060 core-file check (default: the first of
+#                        $A6700_QEMU_BUILD|~/qemu-a6700-build / {q11.1.4/,}qemu-<VERSION of the built tree>
+#                        that exists; the candidates are printed when none does); a difference is a warning.
 #   A6700_LAYOUT_STRICT=1  fail the script when the built binary's snapshot layout drifted from a
 #                        pinned rung (default: warning only; see tools.research.a6700_layout).
 #                        A frozen bin (A6700_BIN_ID) also gets bins/<id>/machine-identity.json (P-004 E3:
@@ -32,7 +33,14 @@
 #                        <repo>/artifacts/a6700-boot/plugins/<id>-<sha8>/ unless PLUGIN_OUT is set.
 set -e
 SRC="$1"; PRIVATE="$2"; HERE="$(cd "$(dirname "$0")" && pwd)"
-[ -n "$SRC" ] && [ -f "$SRC/hw/arm/virt.c" ] || { echo "usage: $0 /path/to/qemu-<version> [PRIVATE_DIR]" >&2; exit 2; }
+[ -n "$SRC" ] && [ -f "$SRC/hw/arm/virt.c" ] || {
+  echo "usage: $0 /path/to/qemu-<version> [PRIVATE_DIR]" >&2
+  # F-193: list the trees this host has (a pristine tree may sit under <build root>/q<ver>/).
+  for t in "${A6700_QEMU_BUILD:-$HOME/qemu-a6700-build}"/qemu-* "${A6700_QEMU_BUILD:-$HOME/qemu-a6700-build}"/q*/qemu-*; do
+    [ -f "$t/hw/arm/virt.c" ] && echo "  tree: $t" >&2
+  done
+  exit 2
+}
 if [ -n "$PRIVATE" ]; then
   DEST="$PRIVATE/$(basename "$(cd "$SRC" && pwd)")"
   if [ ! -f "$DEST/hw/arm/virt.c" ]; then
@@ -60,9 +68,16 @@ fi
 # Build identity (struct-definition hashes, core tree hash) embedded in the layout descriptor.
 python3 "$HERE/build_info.py" gen "$SRC"
 # F-060: the core files must match the canonical base tree the pinned rungs were built from.
-CANON="${A6700_BASE_TREE:-$HOME/qemu-a6700-build/q11.1.4/qemu-11.1.4}"
-if [ -f "$CANON/VERSION" ] && [ "$(cat "$CANON/VERSION")" = "$(cat "$SRC/VERSION")" ] \
-   && [ "$(cd "$CANON" && pwd -P)" != "$(cd "$SRC" && pwd -P)" ]; then
+# F-193: the base tree is found here, not named in the rules file. Candidates (first with a VERSION
+# file equal to the built tree's wins): A6700_BASE_TREE, then <build root>/{q<ver>/,}qemu-<ver>.
+CANON=""; TREE_VER="$(cat "$SRC/VERSION")"; BROOT_C="${A6700_QEMU_BUILD:-$HOME/qemu-a6700-build}"
+CANDS="${A6700_BASE_TREE:+$A6700_BASE_TREE }$BROOT_C/q$TREE_VER/qemu-$TREE_VER $BROOT_C/qemu-$TREE_VER"
+for cand in $CANDS; do
+  if [ -f "$cand/VERSION" ] && [ "$(cat "$cand/VERSION")" = "$TREE_VER" ]; then CANON="$cand"; break; fi
+done
+if [ -z "$CANON" ]; then
+  echo "WARNING: no base tree found for the F-060 core-file check (VERSION $TREE_VER); looked at: $CANDS (set A6700_BASE_TREE)" >&2
+elif [ "$(cd "$CANON" && pwd -P)" != "$(cd "$SRC" && pwd -P)" ]; then
   python3 "$HERE/build_info.py" core-diff "$SRC" "$CANON" || true
 fi
 BDIR=build; EXTRA_CONF=""
