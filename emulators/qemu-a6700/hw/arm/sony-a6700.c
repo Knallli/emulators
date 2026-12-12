@@ -17822,7 +17822,18 @@ static void sony_a6700_instance_init(Object *obj)
  * E9451 LOOKAHEAD: the names menu / play / power are FRONT (type 4) keys; they
  * set a bit of the word the cp-front-key stand-in returns (no AP level).
  */
-#define A6700_AP_KEYS_MAX 256
+/*
+ * E9857: cap raised 256 -> 1024 events (= 512 press/release pairs). The schedule
+ * buffer is heap-allocated (g_new0 in a6700_ap_keys_load) and never snapshotted,
+ * and the layout identity hashes the struct-DEFINITION TEXT, in which the macro
+ * symbol is unchanged - so the raise is snapshot-layout-neutral (contrast E9855 /
+ * DEV_FRICTION F-241, where a struct-FIELD change drifted the layout identity).
+ * 1024 covers the whole single-variable ap-keys density ladder down to the 300 ms
+ * hold floor (~582 events over guest 40000..127000) without further rebuilds.
+ * E9856 hit the old cap with a 500 ms schedule (175 pairs = 350 events; run
+ * e9856-m2-keys500-130k, receipt preserved).
+ */
+#define A6700_AP_KEYS_MAX 1024
 
 typedef struct A6700ApKeyEv {
     uint64_t t_ns;
