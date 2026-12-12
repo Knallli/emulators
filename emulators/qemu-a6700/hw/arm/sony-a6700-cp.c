@@ -634,6 +634,7 @@ typedef struct SonyA6700CpState {
     bool gap_prc_ports;      /* E9599 cp-prc-ports */
     bool gap_scu_cmd;        /* E9599 cp-scu-cmd */
     bool gap_adc_irq;        /* E9599 cp-adc-irq */
+    bool cp_sio_window;      /* E9848 cp-sio-window: SIO register window (C13), inert */
     bool ospi_flash;
     char *ospi_flash_image;
     bool pc_sample;
@@ -6670,6 +6671,22 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         cp_create_regs(sysmem, "cp-dma0", CP_DMA0_BASE, CP_DMA_PAGE, false);
         cp_create_regs(sysmem, "cp-dma1", CP_DMA1_BASE, CP_DMA_PAGE, false);
     }
+    if (s->cp_sio_window) {
+        /*
+         * E9848 cp-sio-window: the CP SIO register window 0xF1005000..0xF100B000
+         * (six channel blocks, stride 0x1000; INVENTORY C13) as plain storage,
+         * reset 0. INERT: the pbl_sio_* driver family is debug-command-only with
+         * no boot caller (E9823), so firmware does not touch the window in
+         * co-sim; per-register semantics stay [U] and no protocol traffic is
+         * fabricated. The SIO INTIDs 0x1BC..0x1C1 are firmware-derived, but the
+         * driver never enables them here, so no GIC wiring is added.
+         */
+        cp_create_regs(sysmem, "cp-sio-window", 0xF1005000, 0x6000, false);
+        error_printf("sony-a6700-cp: cp-sio-window=on (E9848): SIO register window "
+                     "0xF1005000..0xF100B000 (6 blocks stride 0x1000, C13) as plain "
+                     "storage; INERT (pbl_sio_* debug-only, never started), semantics "
+                     "[U], no traffic fabricated\n");
+    }
     if (s->vph_window) {
         /*
          * [A] cp-vph-window: the first VPH page 0xF42A0000 as plain storage
@@ -7703,6 +7720,17 @@ static void cp_set_dma330(Object *obj, bool value, Error **errp)
     SONY_A6700_CP_MACHINE(obj)->dma330 = value;
 }
 
+/* E9848 cp-sio-window */
+static bool cp_get_sio_window(Object *obj, Error **errp)
+{
+    return SONY_A6700_CP_MACHINE(obj)->cp_sio_window;
+}
+
+static void cp_set_sio_window(Object *obj, bool value, Error **errp)
+{
+    SONY_A6700_CP_MACHINE(obj)->cp_sio_window = value;
+}
+
 /* E9470 cp-jpeg */
 static bool cp_get_jpeg(Object *obj, Error **errp)
 {
@@ -8275,6 +8303,16 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "[stand-in] E9428: QEMU pl330 pair at 0xF1056000/0xF1057000 "
                                           "with the image's INTIDs (replaces cp-dma-window); "
                                           "default: off");
+    object_class_property_add_bool(oc, "cp-sio-window", cp_get_sio_window,
+                                   cp_set_sio_window);
+    object_class_property_set_description(oc, "cp-sio-window",
+                                          "[model] E9848: CP SIO register window 0xF1005000..0xF100B000 "
+                                          "(six channel blocks, stride 0x1000; INTID 0x1BC..0x1C1; "
+                                          "INVENTORY C13) as plain storage, reset 0. INERT: the "
+                                          "pbl_sio_* driver family is debug-command-only with no boot "
+                                          "caller (E9823), so firmware never touches it in co-sim; "
+                                          "per-register semantics stay [U], no protocol traffic "
+                                          "fabricated; default: off");
     object_class_property_add_bool(oc, "cp-jpeg", cp_get_jpeg, cp_set_jpeg);
     object_class_property_set_description(oc, "cp-jpeg",
                                           "[model] E9470: CP hardware JPEG codec, decode path (units "

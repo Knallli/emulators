@@ -634,6 +634,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-sio-window": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-tdlaif-ports": {
     "group": "param",
     "type": "uint32"
