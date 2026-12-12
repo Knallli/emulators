@@ -1565,7 +1565,8 @@ drawn:
 }
 
 /*
- * E9444 LOOKAHEAD PROBE gpe-draw-spc (opt-in, requires gpe-draw). Decoded from
+ * E9444 LOOKAHEAD PROBE gpe-draw-spc, promoted to a default-on model by E9846
+ * (requires gpe-draw; =off for a control). Decoded from
  * libgpe.so (rootfs15 /lib, disassembly addresses):
  *  - cslSetCmSprite 0x141d0 serialises 64-byte sprite slots into the CMF buffer:
  *    sizes in words 0xE/0xB: 2 * ((h0 & 7) + 1), 0x9 and 0x1: 4, 0x0: 1, each
@@ -16086,6 +16087,7 @@ enum {
     A6700_DEFON_PULL_DEFER = 1u << 8,
     A6700_DEFON_SERVE_PULL = 1u << 9,
     A6700_DEFON_SERVE_PULL_SPLIT = 1u << 10,
+    A6700_DEFON_GPE_DRAW_SPC = 1u << 11,    /* E9846: default-on promotion */
 };
 
 static void a6700_defon_resolve(SonyA6700MachineState *ms)
@@ -16123,6 +16125,8 @@ static void a6700_defon_resolve(SonyA6700MachineState *ms)
                      A6700_DEFON_SERVE_PULL, "cp-link-serve-pull");
     A6700_DEFON_DROP(!ms->cp_link_serve_pull, cp_link_serve_pull_split,
                      A6700_DEFON_SERVE_PULL_SPLIT, "cp-link-serve-pull-split");
+    A6700_DEFON_DROP(!ms->gpe_draw, gpe_draw_spc, A6700_DEFON_GPE_DRAW_SPC,
+                     "gpe-draw-spc");
 #undef A6700_DEFON_DROP
     if (inert->len) {
         error_printf("a6700: default-on options inert (prerequisite absent, "
@@ -16180,7 +16184,10 @@ static bool sony_a6700_get_gpe_draw_spc(Object *obj, Error **errp)
 
 static void sony_a6700_set_gpe_draw_spc(Object *obj, bool value, Error **errp)
 {
-    ((SonyA6700MachineState *)obj)->gpe_draw_spc = value;
+    ((SonyA6700MachineState *)obj)->defon_explicit |= A6700_DEFON_GPE_DRAW_SPC;
+    SonyA6700MachineState *s = (SonyA6700MachineState *)obj;
+
+    s->gpe_draw_spc = value;
 }
 
 static bool sony_a6700_get_hwtimer_irq(Object *obj, Error **errp)
@@ -17716,14 +17723,20 @@ static void sony_a6700_instance_init(Object *obj)
     /*
      * E9605 owner decision 2026-12-08: pure hardware models default ON (=off
      * for flag-off controls).  Stand-ins (cp-stub, cp-peer and every cp-*-reply
-     * row, cp-front-key, cp-udate, cp-front-media), probes (gpe-draw-spc),
-     * debug (ap-send-trace*, display-scanout), alternatives and host-input
-     * options (ap-keys, dwc3-gadget, sd-slot, sd-card-detect, pcie-rtsta-w1c,
-     * pcie-link-gen3, cp-link-snap) keep their off defaults.
+     * row, cp-front-key, cp-udate, cp-front-media), debug (ap-send-trace*,
+     * display-scanout), alternatives and host-input options (ap-keys,
+     * dwc3-gadget, sd-slot, sd-card-detect, pcie-rtsta-w1c, pcie-link-gen3,
+     * cp-link-snap) keep their off defaults.
+     * E9846 (owner authorization 2026-12-12: no owner gates for a6700):
+     * gpe-draw-spc promotes from the E9444/E9445 libgpe.so decode to a
+     * default-on hardware model; =off is the control.  The defon resolve
+     * drops the defaulted token when gpe-draw=off; an explicit =on without
+     * gpe-draw still refuses.
      */
     s->gpe_execute = true;
     s->sfifo_complete = true;
     s->gpe_draw = true;
+    s->gpe_draw_spc = true;    /* E9846; =off control, drops when gpe-draw=off */
     s->hwtimer_irq = true;
     s->adc_complete = true;
     s->sysv_clock = true;
@@ -19199,12 +19212,12 @@ static void sony_a6700_machine_class_init(ObjectClass *oc, A6700_CLASS_DATA *dat
                                    sony_a6700_get_gpe_draw_spc,
                                    sony_a6700_set_gpe_draw_spc);
     object_class_property_set_description(oc, "gpe-draw-spc",
-                                          "[stand-in] E9444 LOOKAHEAD PROBE (requires gpe-draw): CME draws "
+                                          "[model] E9444/E9445 libgpe.so SPC/CME decode (requires gpe-draw): CME draws "
                                           "start on PE[0xB00], PE[0] is the sync request only; "
                                           "SPC 0xB000 register sprites, 0x9000 fill and 0x1000 "
                                           "texture sprites on RGBA4444/RGBA8888 surfaces with "
                                           "decoded blend factors; everything else refused with a "
-                                          "bounded word dump (default: off)");
+                                          "bounded word dump (default: on (E9846), =off for a control)");
     object_class_property_add_bool(oc, "hwtimer-irq",
                                    sony_a6700_get_hwtimer_irq,
                                    sony_a6700_set_hwtimer_irq);

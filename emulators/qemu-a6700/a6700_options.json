@@ -313,7 +313,7 @@
     "type": "bool"
    },
    "gpe-draw-spc": {
-    "group": "stand-in",
+    "group": "model",
     "type": "bool"
    },
    "gpe-execute": {
@@ -677,6 +677,30 @@
    "models": {
     "group": "param",
     "type": "str"
+   },
+   "standin-wake-cmd": {
+    "group": "stand-in",
+    "type": "uint32"
+   },
+   "standin-wake-cmd-bell-ch": {
+    "group": "stand-in",
+    "type": "uint32"
+   },
+   "standin-wake-cmd-body-off": {
+    "group": "stand-in",
+    "type": "uint32"
+   },
+   "standin-wake-cmd-slot-pa": {
+    "group": "stand-in",
+    "type": "uint32"
+   },
+   "standin-wake-cmd2": {
+    "group": "stand-in",
+    "type": "uint32"
+   },
+   "standin-wake-rewind": {
+    "group": "stand-in",
+    "type": "bool"
    },
    "tomco": {
     "group": "param",
