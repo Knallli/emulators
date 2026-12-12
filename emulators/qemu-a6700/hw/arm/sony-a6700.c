@@ -3019,6 +3019,23 @@ static void a6700_scanout_draw(A6700Scanout *tap, unsigned gpe,
                 if (s->latched) {
                     continue;
                 }
+                /*
+                 * E9855: slot 1 is reserved for the FBRM double-buffer twin of
+                 * window 0 - identical geometry (width, height, stride, bpp),
+                 * different base. E9853 latched a 6x6 glyph buffer
+                 * (0x10a7b980) as window 1 at draw #7, before the second
+                 * 640x480 display buffer (0x38fb4100) was drawn, so every draw
+                 * to buffer A was refused "no free surface" and the census
+                 * counted only buffer B. A window that is not the twin does
+                 * not latch; the refusal below names it. Corrected census:
+                 * evidence record E9855.
+                 */
+                if (i == 1 && tap->surf[0].latched &&
+                    (w != tap->surf[0].width || h != tap->surf[0].height ||
+                     dstride != tap->surf[0].stride_px ||
+                     bpp != tap->surf[0].bpp)) {
+                    continue;
+                }
                 s->latched = true;
                 s->base = dst;
                 s->width = w;
@@ -3036,11 +3053,30 @@ static void a6700_scanout_draw(A6700Scanout *tap, unsigned gpe,
                 break;
             }
             if (idx < 0) {
+                /*
+                 * E9855: slot 1 is reserved for the double-buffer twin of
+                 * window 0, so a non-twin window is refused here even though
+                 * slot 1 is still free; the `third` counter dedups both
+                 * slot-1 refusals (no struct change, layout identity intact).
+                 */
                 if (!tap->refused.third++) {
-                    error_printf("a6700-scanout: draw #%" PRIu64 " op=0x%02x "
-                                 "dst=0x%08x refused: no free surface (two "
-                                 "windows latched), no snapshot\n", draw_count,
-                                 op, dst);
+                    if (tap->surf[0].latched && !tap->surf[1].latched) {
+                        error_printf("a6700-scanout: draw #%" PRIu64
+                                     " op=0x%02x %ux%u dst=0x%08x stride=%u "
+                                     "bpp=%u refused: not the double-buffer "
+                                     "twin of window 0 (base=0x%08x %ux%u %s "
+                                     "stride=%u), slot 1 reserved, no "
+                                     "snapshot\n", draw_count, op, w, h, dst,
+                                     dstride, bpp, tap->surf[0].base,
+                                     tap->surf[0].width, tap->surf[0].height,
+                                     a6700_scanout_format(tap->surf[0].bpp),
+                                     tap->surf[0].stride_px);
+                    } else {
+                        error_printf("a6700-scanout: draw #%" PRIu64
+                                     " op=0x%02x dst=0x%08x refused: no free "
+                                     "surface (two windows latched), no "
+                                     "snapshot\n", draw_count, op, dst);
+                    }
                 }
                 return;
             }
