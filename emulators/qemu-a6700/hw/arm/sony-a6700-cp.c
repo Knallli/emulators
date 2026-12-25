@@ -9019,22 +9019,19 @@ static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h);
 
 static void cp_fopd_result(void)
 {
-    static uint32_t grad, mean;     /* of one picture line above the moving square; constant */
+    uint32_t grad = 0, mean = 0;    /* of one picture line above the moving square, at the current exposure */
     double d = ((double)a6700_lens_focus() - cp_lens_scene) / CP_FOPD_DEPTH;
     uint32_t v;
+    int was = cp_scene_luma(0, 100, 640, 424);
 
-    if (!grad) {
-        int was = cp_scene_luma(0, 100, 640, 424);
+    for (unsigned x = 1; x < 640; x++) {
+        int y = cp_scene_luma(x, 100, 640, 424);
 
-        for (unsigned x = 1; x < 640; x++) {
-            int y = cp_scene_luma(x, 100, 640, 424);
-
-            grad += abs(y - was);
-            mean += y;
-            was = y;
-        }
-        mean /= 639;
+        grad += abs(y - was);
+        mean += y;
+        was = y;
     }
+    mean /= 639;
     v = grad * (CP_FOPD_PIXELS / 4) / (1.0 + d * d);
     for (unsigned i = 0; i < sizeof(cp_fopd_kind) - 1; i++) {
         char k = cp_fopd_kind[i];
