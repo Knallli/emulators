@@ -8293,6 +8293,13 @@ static void cp_scene_expose(unsigned still_v, hwaddr dgain)
     }
     f *= g;
     if (!cp_scene_exposed || f != cp_scene_f) {
+        static unsigned logged;
+
+        if (logged++ < 3000) {      /* integration run only, not for main */
+            fprintf(stderr, "a6700-scene: %" PRId64 " %s dgain@%08x svr=%u shr=%u cg=%u code=%u g=%.3f f=%.4f\n",
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), still_v ? "still" : "live", (unsigned)dgain,
+                    r[0x12] | r[0x13] << 8, shr, r[0x2D] & 1, code, g, f);
+        }
         cp_scene_f = f;
         for (unsigned v = 0; v < 256; v++) {
             cp_scene_lut[v] = MIN(v * f + 0.5, 255.0);
