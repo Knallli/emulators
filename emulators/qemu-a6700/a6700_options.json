@@ -738,6 +738,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-audio": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-bootmode": {
     "group": "param",
     "type": "uint32"
@@ -1037,6 +1041,10 @@
    "cp-rr-slice-ns": {
     "group": "param",
     "type": "uint32"
+   },
+   "cp-sacore": {
+    "group": "model",
+    "type": "bool"
    },
    "cp-scu-cmd": {
     "group": "model",

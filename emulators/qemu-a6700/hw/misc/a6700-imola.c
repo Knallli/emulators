@@ -18,7 +18,10 @@
  *              +0x200/+0x204  interrupt status (bit 8 + ch) and enable (2731b0, 2731e8); INTID 41
  *  Packet area (273714), addresses in the core's view: header byte 0x18 = channels, halfword 0x1a =
  *  event slots per channel (header at +0x100 of the area at +0x90); word 0x1c + 8*ch = command buffer (0x80 bytes), word 0x20 + 8*ch = event ring.
- *  A command is: byte 0 = channel, byte 1 = code.
+ *  A command is: byte 0 = channel, byte 1 = code.  One encoder session is 0x0d init, 0x0f create channel,
+ *  0x10 remove channel (269110, 26948c), 0x11 exit (269748, [I] by its place in the sequence).  After
+ *  "exit" the core is held again [I]: ImolaVcdBoot refuses a released one (268460) and no caller of the
+ *  assert (272954) exists, so on the camera something else (its power domain [U]) must put it back.
  *
  *  Events: flag bit 31 = "firmware runs" (22ead8: ends the SM's boot wait, then it sends command 0x0d).
  *  Flag bit 29 | index of the newest slot = messages in the event ring, 0x80 bytes each, type in byte 2;
@@ -48,6 +51,7 @@
 #define IMOLA_BOOT_NS    (10 * SCALE_MS)   /* [A] firmware start time */
 #define IMOLA_INIT_NS    (1 * SCALE_MS)    /* [A] */
 #define IMOLA_CMD_INIT   0x0d
+#define IMOLA_CMD_EXIT   0x11
 #define IMOLA_EV_RUNS    0x80000000u
 #define IMOLA_EV_RING    0x20000000u
 #define IMOLA_MSG_SIZE   0x80
@@ -145,6 +149,10 @@ static void imola_command(A6700Imola *s, int ch)
     s->mbox_regs[0x40 / 4 + ch] = IMOLA_REPLY_DONE;
     if (cmd[1] == IMOLA_CMD_INIT && ch == 0) {
         timer_mod(s->init, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + IMOLA_INIT_NS);
+    } else if (cmd[1] == IMOLA_CMD_EXIT && ch == 0) {
+        /* The driver writes no reset after "exit", but its next boot wants the core held (268460): [I] */
+        s->core_regs[0x80 / 4] = 1;
+        timer_del(s->init);
     }
 }
 

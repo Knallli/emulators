@@ -64,6 +64,7 @@
 #include "a6700-bcm-bt.h"
 #include "a6700-bcm-wlan.h"
 #include "a6700-logrl.h"
+#include "hw/misc/a6700-sabin.h"
 #include "a6700-sha.h"
 #include "../misc/a6700-rcpix.h"
 #include "../misc/a6700-spi0.h"
@@ -4107,44 +4108,12 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
  * +0 destination, +4 pitch and +0x10/+0x14 width/height in 16-bit pixels, +0x1C the
  * pattern of a pixel pair.
  */
-#define A6700_APSABIN_SIZE      0x1000
 #define A6700_APSABIN_DRAM      0x400000000ULL    /* 32-bit bus addresses of AP DRAM */
 #define A6700_APSABIN_MAX_DIM   8192
 #define A6700_APSABIN_BYTES_PER_US 1000           /* [A] the time a job takes */
-#define A6700_APSABIN_PENDING   (0x104 / 4)
-#define A6700_APSABIN_ENABLE    (0x108 / 4)
-
-typedef struct A6700ApSabin {
-    MemoryRegion mr;
-    qemu_irq irq;
-    QEMUTimer *timer;
-    uint32_t r[A6700_APSABIN_SIZE / 4];
-    bool level;
-    unsigned refused;
-} A6700ApSabin;
-
-static void a6700_apsabin_update(A6700ApSabin *s)
-{
-    bool level = (s->r[0] & 1) && (s->r[A6700_APSABIN_PENDING] & s->r[A6700_APSABIN_ENABLE] & 0xFF);
-
-    if (level != s->level) {
-        s->level = level;
-        qemu_set_irq(s->irq, level);
-    }
-}
-
-static void a6700_apsabin_done(void *opaque)
-{
-    A6700ApSabin *s = opaque;
-
-    s->r[1] &= ~1u;
-    s->r[0x100 / 4] |= 1;
-    s->r[A6700_APSABIN_PENDING] |= 1;
-    a6700_apsabin_update(s);
-}
 
 /* Runs the job; returns the number of bytes written, or 0 for a job this model does not know. */
-static uint64_t a6700_apsabin_run(A6700ApSabin *s)
+static uint64_t a6700_apsabin_job(A6700Sabin *s)
 {
     uint64_t prog = ((uint64_t)s->r[0x60 / 4] << 32 | s->r[0x30 / 4]);
     uint64_t par = (uint64_t)s->r[0x110 / 4] << 2;
@@ -4180,85 +4149,34 @@ static uint64_t a6700_apsabin_run(A6700ApSabin *s)
     return (uint64_t)width * 2 * height;
 }
 
-static uint64_t a6700_apsabin_read(void *opaque, hwaddr offset, unsigned size)
+static int64_t a6700_apsabin_run(A6700Sabin *s)
 {
-    A6700ApSabin *s = opaque;
+    uint64_t bytes = a6700_apsabin_job(s);
 
-    return s->r[offset / 4];
-}
-
-static void a6700_apsabin_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
-{
-    A6700ApSabin *s = opaque;
-    uint32_t old = s->r[offset / 4];
-
-    if (offset == A6700_APSABIN_PENDING * 4) {
-        s->r[offset / 4] = old & ~(uint32_t)value;
-        a6700_apsabin_update(s);
-        return;
+    if (bytes) {
+        return bytes * 1000 / A6700_APSABIN_BYTES_PER_US;
     }
-    s->r[offset / 4] = value;
-    if (offset == 4) {
-        if ((value & 1) && !(old & 1)) {
-            uint64_t bytes = a6700_apsabin_run(s);
-
-            if (bytes) {
-                timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                          bytes * 1000 / A6700_APSABIN_BYTES_PER_US);
-            } else if (s->refused++ < 8) {
-                error_report("a6700-apsabin: unknown job (program 0x%08x, parameters 0x%08x): "
-                             "not completed", s->r[0x30 / 4], s->r[0x110 / 4]);
-            }
-        } else if (!(value & 1)) {
-            timer_del(s->timer);
-        }
+    if (s->refused++ < 8) {
+        error_report("a6700-apsabin: unknown job (program 0x%08x, parameters 0x%08x): "
+                     "not completed", s->r[0x30 / 4], s->r[0x110 / 4]);
     }
-    a6700_apsabin_update(s);
+    return -1;
 }
-
-static const MemoryRegionOps a6700_apsabin_ops = {
-    .read = a6700_apsabin_read,
-    .write = a6700_apsabin_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
-};
 
 static const VMStateDescription vmstate_a6700_apsabin = {
     .name = "a6700-apsabin",
     .version_id = 1,
     .minimum_version_id = 1,
-    .fields = (const VMStateField[]) {
-        VMSTATE_UINT32_ARRAY(r, A6700ApSabin, A6700_APSABIN_SIZE / 4),
-        VMSTATE_BOOL(level, A6700ApSabin),
-        VMSTATE_TIMER_PTR(timer, A6700ApSabin),
-        VMSTATE_END_OF_LIST()
-    },
+    .fields = A6700_SABIN_VMSTATE_FIELDS,
 };
-
-static void a6700_apsabin_reset(void *opaque)
-{
-    A6700ApSabin *s = opaque;
-
-    timer_del(s->timer);
-    memset(s->r, 0, sizeof(s->r));
-    s->level = false;
-    qemu_set_irq(s->irq, 0);
-}
 
 static void a6700_create_apsabin(MemoryRegion *sysmem, DeviceState *gic)
 {
     static const hwaddr base[] = { 0xF3070000, 0xF3080000, 0xF3170000, 0xF3180000 };
 
     for (unsigned i = 0; i < ARRAY_SIZE(base); i++) {
-        A6700ApSabin *s = g_new0(A6700ApSabin, 1);
-
-        s->irq = qdev_get_gpio_in(gic, 0x2A - 32 + 3 * i);
-        s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a6700_apsabin_done, s);
-        memory_region_init_io(&s->mr, NULL, &a6700_apsabin_ops, s, "a6700-apsabin",
-                              A6700_APSABIN_SIZE);
-        memory_region_add_subregion_overlap(sysmem, base[i], &s->mr, 1);
-        vmstate_register(NULL, (int)(base[i] >> 12), &vmstate_a6700_apsabin, s);
-        qemu_register_reset(a6700_apsabin_reset, s);
+        a6700_sabin_create(sysmem, base[i], 1, qdev_get_gpio_in(gic, 0x2A - 32 + 3 * i),
+                           "a6700-apsabin", &vmstate_a6700_apsabin, 1, a6700_apsabin_run);
     }
 }
 
