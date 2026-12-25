@@ -9391,7 +9391,9 @@ static const char *cp_rc_link10(const uint32_t *wr, const uint32_t *sc, unsigned
 
 static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc, const uint32_t *kwk)
 {
-    g_autofree uint8_t *src = NULL, *dst = NULL, *a = NULL, *b = NULL, *frame = NULL;
+    g_autofree uint8_t *src = NULL, *dst = NULL, *a = NULL, *b = NULL;
+    uint8_t *pic;
+    size_t pitch;
     uint32_t hstep = sc[0x18 / 4], vstep = sc[0x1C / 4], sw, sh, dw, dh, fw, fh, x0 = 0, y0 = 0;
     bool framed = kwk && (kwk[0x0C / 4] & 1);
     CpAicPort in, out;
@@ -9435,25 +9437,28 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
             cp_rc_10to8(src + (size_t)y * in.lb, a + (size_t)y * sw * 2, sw);
         }
     }
-    b = g_malloc((size_t)dw * 2 * dh);
-    a6700_rc_scale(deep ? a : src, deep ? sw * 2 : in.lb, sw, sh, b, dw * 2, dw, dh, hstep, vstep);
-    frame = g_malloc((size_t)fw * 2 * fh);
+    if (deep) {
+        pic = b = g_malloc((size_t)fw * 2 * fh);
+        pitch = fw * 2;
+    } else {
+        pic = dst;
+        pitch = out.lb;
+    }
     if (framed) {
         const uint8_t luma = kwk[0x20 / 4] >> 4, c[2] = { kwk[0x24 / 4] >> 4, kwk[0x24 / 4] >> 20 };
 
-        for (size_t i = 0; i < (size_t)fw * fh; i++) {
-            frame[2 * i] = c[i & 1];
-            frame[2 * i + 1] = luma;
+        for (uint32_t y = 0; y < fh; y++) {
+            for (uint32_t x = 0; x < fw; x++) {
+                pic[(size_t)y * pitch + 2 * x] = c[x & 1];
+                pic[(size_t)y * pitch + 2 * x + 1] = luma;
+            }
         }
     }
-    for (uint32_t y = 0; y < dh; y++) {
-        memcpy(frame + ((size_t)(y0 + y) * fw + x0) * 2, b + (size_t)y * dw * 2, (size_t)dw * 2);
-    }
-    for (uint32_t y = 0; y < fh; y++) {
-        if (deep) {
-            cp_rc_8to10(frame + (size_t)y * fw * 2, dst + (size_t)y * out.lb, fw);
-        } else {
-            memcpy(dst + (size_t)y * out.lb, frame + (size_t)y * fw * 2, out.lb);
+    a6700_rc_scale(deep ? a : src, deep ? sw * 2 : in.lb, sw, sh, pic + (size_t)y0 * pitch + 2 * x0, pitch, dw, dh,
+                   hstep, vstep);
+    if (deep) {
+        for (uint32_t y = 0; y < fh; y++) {
+            cp_rc_8to10(pic + (size_t)y * pitch, dst + (size_t)y * out.lb, fw);
         }
     }
     if (wr[0] & CP_RC_REVERSE) {
