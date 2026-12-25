@@ -15,6 +15,9 @@ void a6700_lens_create(DeviceState *gpio, bool mf);
 /* The aperture the lens stands at: 0x1000 + 256 * Av (N^2 = 2^Av); F2.8 before the lens exists. */
 uint16_t a6700_lens_aperture(void);
 
+/* The focus position the lens stands at. */
+uint16_t a6700_lens_focus(void);
+
 /* One V of the body: the lens sends its per-V frame. */
 void a6700_lens_vd(void);
 

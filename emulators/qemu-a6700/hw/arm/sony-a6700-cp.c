@@ -8751,10 +8751,10 @@ static CpRegs *cp_cev_regs[ARRAY_SIZE(cp_cev_page)];
  * write: a W port (+0x280 / +0x380 of the DSTLV groups), else a read port.
  * [O] AIF167, AIF168 and AIF170 (FOPD unit, started by 0x262740 through 0xB45370; channel table 0x10E391C entries
  * 0xF3580380, 0xF3582200, 0xF3582300) refuse the next start while GO is still set.  [I] They end with the frame like
- * the others while the unit runs (+0x400 bit 0); its completion interrupt is the unit's (cp-fopd-events), the
- * ports raise none [U].  [I] The table's second word marks the direction (top byte 0xFF:
- * write port, 0: read port), as for the ports of known direction.  [U] what a focus detection frame holds: no data is
- * written and nothing is detected, so the firmware cannot read picture bytes as detection statistics.
+ * the others while the unit runs (+0x400 bit 0); the unit's completion interrupt and results are
+ * cp-fopd-events.  [I] The table's second word marks the direction (top byte 0xFF:
+ * write port, 0: read port), as for the ports of known direction.  [U] what the AIF168 / AIF170 outputs hold: no data is
+ * written to them.  The ports raise no interrupt of their own [U].
  */
 static const struct { hwaddr addr; bool write; } cp_cev_port[] = {
     { 0xF3C11400ULL, true },  { 0xF3C11480ULL, true },  { 0xF3C22200ULL, false }, { 0xF3C22400ULL, true },
@@ -8834,7 +8834,7 @@ static qemu_irq cp_cev_irq_l0[2];
  * The FOPD job of the still (part of cp-camcore-events): [O] it subscribes FopdCam0PigInterruption (start 0x77150E
  * bit 28, end 0x771604 bit 29) for FOPD unit 0: status 0xF3580764 (write 1 to clear), enable +4, INTID 0x68 (handler
  * 0x77271C).  [I] The events are CamCore0's pixel input of the still frame: start and end with it.  Its on-chip
- * source ports ch164/165 then are consumed.  [U] what it detects: nothing is written.
+ * source ports ch164/165 then are consumed.  The results the CP reads are registers (see cp_fopd_result()).
  */
 #define CP_FOPD0_STAT       0x764
 #define CP_FOPD0_ENABLE     0x768
@@ -8848,7 +8848,7 @@ static uint32_t cp_cev_dst_ends;
  * (0x4AED18) subscribes 0x2EACE9/0x2EADA9 and 0x84CDA3/0x84CDE9, which enables 0x249 at +4: unit 0 bits 0/6, unit 1
  * bits 3/9.  The end callback 0x84CDE8 runs "LatchDetectFOPD_Async" (0x3BCB9C): without it the CP never computes the
  * autofocus search and takes no still in AF.  [I] while the FOPD unit runs (+0x400 bit 0), one start and one end per
- * frame, with its input (CLV start and end).  [U] the detection data (AIF168 to 0xFE82F000, AIF170): not written.
+ * frame, with its input (CLV start and end).  [U] the image outputs (AIF168 to 0xFE82F000, AIF170): not written.
  */
 static bool cp_fopd_events = true;
 
@@ -8997,11 +8997,68 @@ static void cp_cev_set(CpRegs *r, hwaddr word, hwaddr enable, uint32_t bit)
     }
 }
 
+/*
+ * The result registers of unit 0 (part of cp-fopd-events), 0xF3581000..0xF358139C, which the CP reads at each detection
+ * end (0x7874CA) [O addresses and masks].  [I] from the test values of 0x84D04E and the scaling of 0x9D0D8A: 'v' a
+ * focus value (25 bits), 'c' a pixel count (14 bits), 's' a sum (24 bits); '.' is not read.  [U] which window and filter
+ * each register is: all windows get the same numbers.  [A] the focus value is the gradient of the scene's colour bars,
+ * reduced by 1 / (1 + (d / CP_FOPD_DEPTH)^2) for d = |lens position - scene distance|; the picture is not blurred.
+ * [I] register 104 is window 0's second series (the CP's peak test wants it to fall on both sides like the first);
+ * it gets the same value.  The other windows' second registers stay constant.
+ */
+#define CP_FOPD_RESULT      0xF3581000ULL
+#define CP_FOPD_PIXELS      0x1000
+#define CP_FOPD_DEPTH       256.0
+static const char cp_fopd_kind[] =
+    "vvcvvcvcssvcvcssvcvcssvcvcsscvvcvvcvcsscvvcvvcvcsscvvcvvcvcssvcvcssvcvcssvcvcssc"
+    "vvcvvcvcsscvvcvvcvcsscvvvvvcvcssvcvcssvcvcssvcvcsscvvcvvcvcsscvvcvvcvcsscvvcvvcv"
+    "csscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscv.cc";
+static uint32_t cp_lens_scene = 0x1700;     /* cp-lens-scene: the scene's distance as a lens focus position [A] */
+
+static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h);
+
+static void cp_fopd_result(void)
+{
+    static uint32_t grad, mean;     /* of one picture line above the moving square; constant */
+    double d = ((double)a6700_lens_focus() - cp_lens_scene) / CP_FOPD_DEPTH;
+    uint32_t v;
+
+    if (!grad) {
+        int was = cp_scene_luma(0, 100, 640, 424);
+
+        for (unsigned x = 1; x < 640; x++) {
+            int y = cp_scene_luma(x, 100, 640, 424);
+
+            grad += abs(y - was);
+            mean += y;
+            was = y;
+        }
+        mean /= 639;
+    }
+    v = grad * (CP_FOPD_PIXELS / 4) / (1.0 + d * d);
+    for (unsigned i = 0; i < sizeof(cp_fopd_kind) - 1; i++) {
+        char k = cp_fopd_kind[i];
+
+        if (k != '.') {
+            address_space_stl_le(&address_space_memory, CP_FOPD_RESULT + 4 * i,
+                                 k == 'v' ? v : k == 'c' ? CP_FOPD_PIXELS : mean * CP_FOPD_PIXELS,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+    }
+}
+
 static void cp_cev_fopd_frame(bool end)
 {
     CpRegs *f = cp_cev_regs[CEV_PIG];
 
+    /* [I] the sensor delivers one frame per SVR + 1 camera V (registers 0x12/13, cp_scene_expose()). */
+    if (cp_p2s && cp_p2s->svalid[0x12] && (cp_cev->frames - 1) % ((cp_p2s->sreg[0x12] | cp_p2s->sreg[0x13] << 8) + 1)) {
+        return;
+    }
     if (cp_fopd_events && f && (f->r[CP_CEV_FOPD_GO >> 2] & 1)) {
+        if (end) {
+            cp_fopd_result();
+        }
         cp_cev_set(f, CP_FOPD0_STAT, CP_FOPD0_ENABLE, BIT(end ? 6 : 0));
         cp_cev_set(f, CP_FOPD0_STAT, CP_FOPD0_ENABLE, BIT(end ? 9 : 3));
     }
@@ -18188,6 +18245,16 @@ static void cp_set_fopd_events(Object *obj, bool value, Error **errp)
     cp_fopd_events = value;
 }
 
+static void cp_get_lens_scene(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &cp_lens_scene, errp);
+}
+
+static void cp_set_lens_scene(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, &cp_lens_scene, errp);
+}
+
 static bool cp_get_lens(Object *obj, Error **errp)
 {
     return cp_lens;
@@ -19191,6 +19258,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-dgain",
                                           "[model] the body's digital gain (+0x4410 of 0xF3C10000 live view, "
                                           "0xF3610000 movie) on the pictures; =off: sensor exposure only");
+    object_class_property_add(oc, "cp-lens-scene", "uint32", cp_get_lens_scene, cp_set_lens_scene, NULL, NULL);
+    object_class_property_set_description(oc, "cp-lens-scene",
+                                          "[param] [A] distance of the scene as a lens focus position "
+                                          "(default: 0x1700)");
     object_class_property_add_bool(oc, "cp-fopd-events", cp_get_fopd_events, cp_set_fopd_events);
     object_class_property_set_description(oc, "cp-fopd-events",
                                           "[model] focus detection start and end events per live view frame "
