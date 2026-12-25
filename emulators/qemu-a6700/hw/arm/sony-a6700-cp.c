@@ -9244,6 +9244,11 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
  *   [O] a fill programs only the write port: geometry, the fill word +0x0C (0xB44680) and +0x00 bit 5.
  *   [O] a resize programs both ports and the scaler (0xB89F2C..): +0x00 bit 0 on, +0x18 / +0x1C horizontal and
  *       vertical source step in 1/4096 pixel, +0x28 / +0x2C source and destination width << 16 | height.
+ *   [O] ResizeWithKwk (still thumbnail, stage ThmResize 0x47CB74 -> setter 0xB8A9E2) also programs a frame stage at
+ *       the engine block + 0xE000: +0x0C bit 0 on, +0x14 picture size, +0x18 its position x << 16 | y, +0x1C frame
+ *       size (width << 16 | height), +0x20 Y and +0x24 two chroma words.  Still thumbnail: 160 x 106 at (0, 7) in
+ *       160 x 120, colour 0, 0x800, 0x800 (black): the engine writes the whole frame.  [I] the field roles; [I] the
+ *       colour words are 12-bit, [A] the low half of +0x24 is Cb.
  *   [I] pixels are two bytes, C then Y, C = Cb on even and Cr on odd pixels (the black fill word is 0x00800080).
  *   [O] unit table 0xE77EDC: twelve engines, at 0xF4040000 / 0xF4060000 / 0xF4070000 and the same three
  *       offsets in the next three 1 MiB steps (channels 0x62.., 0x76.., 0x8A.., 0x9E..).
@@ -9259,6 +9264,7 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
 #define CP_RC_R_PORT    0x200
 #define CP_RC_W_PORT    0x280
 #define CP_RC_FILL      0x20
+#define CP_RC_KWK       0xD000          /* the frame stage, from the engine page */
 #define CP_RC_REVERSE   0x8
 #define CP_RC_FORMAT    0x6
 #define CP_RC_FORMAT_YC 0x2
@@ -9383,22 +9389,32 @@ static const char *cp_rc_link10(const uint32_t *wr, const uint32_t *sc, unsigned
     return cp_aic_lines_rw(&out, dst, true);
 }
 
-static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc)
+static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc, const uint32_t *kwk)
 {
-    g_autofree uint8_t *src = NULL, *dst = NULL;
-    uint32_t hstep = sc[0x18 / 4], vstep = sc[0x1C / 4], sw, sh, dw, dh;
+    g_autofree uint8_t *src = NULL, *dst = NULL, *a = NULL, *b = NULL, *frame = NULL;
+    uint32_t hstep = sc[0x18 / 4], vstep = sc[0x1C / 4], sw, sh, dw, dh, fw, fh, x0 = 0, y0 = 0;
+    bool framed = kwk && (kwk[0x0C / 4] & 1);
     CpAicPort in, out;
     const char *why;
 
     cp_aic_port_get(rd, &in);
     cp_aic_port_get(wr, &out);
     /* [O] the scaler words give the pixel widths; a line of 2.5 bytes per pixel is 10-bit (still development) */
-    bool deep = in.lb == (sc[0x28 / 4] >> 16) / 2 * 5 && out.lb == (sc[0x2C / 4] >> 16) / 2 * 5;
+    uint32_t outw = framed ? kwk[0x1C / 4] >> 16 : sc[0x2C / 4] >> 16;
+    bool deep = in.lb == (sc[0x28 / 4] >> 16) / 2 * 5 && out.lb == outw / 2 * 5;
 
     sw = deep ? in.lb / 5 * 2 : in.lb / 2, sh = in.lines, dw = deep ? out.lb / 5 * 2 : out.lb / 2, dh = out.lines;
-    /* [O] the still thumbnail: 160 x 106 into a 160 x 120 buffer; [A] the engine writes the scaler's lines only */
-    if (sc[0x2C / 4] >> 16 == dw && (sc[0x2C / 4] & 0xFFFF) < dh) {
-        out.lines = dh = sc[0x2C / 4] & 0xFFFF;
+    fw = dw, fh = dh;
+    if (framed) {
+        dw = sc[0x2C / 4] >> 16, dh = sc[0x2C / 4] & 0xFFFF;
+        x0 = kwk[0x18 / 4] >> 16, y0 = kwk[0x18 / 4] & 0xFFFF;
+        if (kwk[0x14 / 4] != sc[0x2C / 4] || kwk[0x1C / 4] != (fw << 16 | fh) || (x0 & 1) || x0 + dw > fw ||
+            y0 + dh > fh) {
+            return "frame stage and port geometry do not describe a framed resize";
+        }
+    } else if (sc[0x2C / 4] >> 16 == dw && (sc[0x2C / 4] & 0xFFFF) < dh) {
+        /* [A] without the frame stage the engine writes the scaler's lines only */
+        out.lines = fh = dh = sc[0x2C / 4] & 0xFFFF;
     }
     if (!(sc[0] & 1) || !cp_rc_bounded(&in) || !cp_rc_bounded(&out) || !hstep || !vstep ||
         sc[0x28 / 4] != (sw << 16 | sh) || sc[0x2C / 4] != (dw << 16 | dh)) {
@@ -9411,20 +9427,34 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
         return why;
     }
     if (deep) {
-        g_autofree uint8_t *a = g_malloc((size_t)sw * 2 * sh), *b = g_malloc((size_t)dw * 2 * dh);
-
         if (wr[0] & CP_RC_REVERSE) {
             return "a mirrored 10-bit resize is not decoded";
         }
+        a = g_malloc((size_t)sw * 2 * sh);
         for (uint32_t y = 0; y < sh; y++) {
             cp_rc_10to8(src + (size_t)y * in.lb, a + (size_t)y * sw * 2, sw);
         }
-        a6700_rc_scale(a, sw * 2, sw, sh, b, dw * 2, dw, dh, hstep, vstep);
-        for (uint32_t y = 0; y < dh; y++) {
-            cp_rc_8to10(b + (size_t)y * dw * 2, dst + (size_t)y * out.lb, dw);
+    }
+    b = g_malloc((size_t)dw * 2 * dh);
+    a6700_rc_scale(deep ? a : src, deep ? sw * 2 : in.lb, sw, sh, b, dw * 2, dw, dh, hstep, vstep);
+    frame = g_malloc((size_t)fw * 2 * fh);
+    if (framed) {
+        const uint8_t luma = kwk[0x20 / 4] >> 4, c[2] = { kwk[0x24 / 4] >> 4, kwk[0x24 / 4] >> 20 };
+
+        for (size_t i = 0; i < (size_t)fw * fh; i++) {
+            frame[2 * i] = c[i & 1];
+            frame[2 * i + 1] = luma;
         }
-    } else {
-        a6700_rc_scale(src, in.lb, sw, sh, dst, out.lb, dw, dh, hstep, vstep);
+    }
+    for (uint32_t y = 0; y < dh; y++) {
+        memcpy(frame + ((size_t)(y0 + y) * fw + x0) * 2, b + (size_t)y * dw * 2, (size_t)dw * 2);
+    }
+    for (uint32_t y = 0; y < fh; y++) {
+        if (deep) {
+            cp_rc_8to10(frame + (size_t)y * fw * 2, dst + (size_t)y * out.lb, fw);
+        } else {
+            memcpy(dst + (size_t)y * out.lb, frame + (size_t)y * fw * 2, out.lb);
+        }
     }
     if (wr[0] & CP_RC_REVERSE) {
         /*
@@ -9432,14 +9462,14 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
          * (display resize of playback: last pixel of the buffer, gap -608, a 180 degree turn), so a line
          * steps by gap - line bytes.  [A] Cb stays on even pixels.
          */
-        for (uint32_t y = 0; y < dh; y++) {
+        for (uint32_t y = 0; y < fh; y++) {
             uint8_t *line = dst + (size_t)y * out.lb;
             g_autofree uint8_t *fwd = g_memdup2(line, out.lb);
 
-            for (uint32_t x = 0; x < dw; x++) {
-                uint8_t *d = line + 2 * (dw - 1 - x);
+            for (uint32_t x = 0; x < fw; x++) {
+                uint8_t *d = line + 2 * (fw - 1 - x);
 
-                d[0] = fwd[2 * ((x & ~1u) | ((dw - 1 - x) & 1))];
+                d[0] = fwd[2 * ((x & ~1u) | ((fw - 1 - x) & 1))];
                 d[1] = fwd[2 * x + 1];
             }
         }
@@ -9526,7 +9556,7 @@ static void cp_rc_run(void *opaque)
     } else if ((rd[0] & (CP_RC_REVERSE | 0x10)) || (wr[0] & 0x10)) {
         why = "port direction is not decoded";
     } else {
-        why = cp_rc_resize(rd, wr, sc);
+        why = cp_rc_resize(rd, wr, sc, n < CP_RC_DST0 ? &regs[CP_RC_KWK >> 2] : NULL);
     }
     if (why) {
         if (!cp_rc_refused) {
