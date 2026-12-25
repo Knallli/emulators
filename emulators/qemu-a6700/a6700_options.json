@@ -790,6 +790,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-dgain": {
+    "group": "model",
+    "type": "bool"
+   },
    "cp-dial": {
     "group": "harness",
     "type": "str"

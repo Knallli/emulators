@@ -8195,23 +8195,31 @@ static uint32_t cp_scene_frame;
  *     gain under the same scene and exposure target.
  * [A] the scene: 200 cd/m2 at a pattern value of 255, lens transmission 0.65, saturation-based ISO 100 at gain 1,
  *     which gives CP_OPD_SCENE = 475 x 78 / (0.65 x 200).  The pattern's values are linear light.
- * [A] OPD measures before any digital gain.  Gain the image processor applies later is not modelled.
+ * cp-dgain (default on): [O] the body's digital gain ("PQD_DigitalGain" 0xAB2744, per frame) is the linear word
+ *     4096 = 1.0 that 0x78168C writes at +0x4410 of the unit: 0xF3C10000 per photo live view frame, 0xF3610000 per
+ *     movie frame.  The live view and movie pictures are multiplied by it.  [I] which unit serves which picture,
+ *     from the write counts of traced runs.  [I] OPD measures after it (the live unit's): with statistics that did not
+ *     show the gain, the firmware raised it without end (A mode, F11).  [U] the movie unit's gain in OPD.  The still's
+ *     gain is not applied ([U]: the one still write seen was 1.0, after the RAW's time).
  */
 #define CP_P2S_V            920
 #define CP_P2S_STILL_UNITS  (2 * CP_P2S_V)
 #define CP_P2S_CG_RATIO     3.0
 #define CP_OPD_SCENE        285.0
+#define CP_DGAIN_LIVE       0xF3C14410
+#define CP_DGAIN_MOVIE      0xF3614410
+static bool cp_dgain = true;
 static bool cp_opd = true;
 static bool cp_scene_exposed;           /* the three below follow the registers; derived, any value restores */
 static double cp_scene_f;
 static uint8_t cp_scene_lut[256];
 
-/* still_v: the V total of a still frame's readout, 0 for live view. */
-static void cp_scene_expose(unsigned still_v)
+/* still_v: the V total of a still frame's readout, 0 for live view; dgain: the picture's gain register, or 0. */
+static void cp_scene_expose(unsigned still_v, hwaddr dgain)
 {
     const uint8_t *r = cp_p2s ? cp_p2s->sreg : NULL;
     unsigned shr, code;
-    double units, f;
+    double units, f, g = 1.0;
 
     if (!cp_opd || !r || !cp_p2s->svalid[0x16] || !cp_p2s->svalid[0x2E]) {
         cp_scene_exposed = false;
@@ -8223,6 +8231,12 @@ static void cp_scene_expose(unsigned still_v)
                     : ((r[0x12] | r[0x13] << 8) + 1.0) * CP_P2S_V - shr;
     units = MAX(units, 1.0);
     f = units * 4095.0 / (4095 - code) / (r[0x2D] & 1 ? 1.0 : CP_P2S_CG_RATIO) / CP_OPD_SCENE / pow(2.0, (a6700_lens_aperture() - 0x1000) / 256.0);
+    if (cp_dgain && dgain) {
+        uint32_t word = address_space_ldl_le(&address_space_memory, dgain, MEMTXATTRS_UNSPECIFIED, NULL);
+
+        g = word ? word / 4096.0 : 1.0;         /* 0: not written yet */
+    }
+    f *= g;
     if (!cp_scene_exposed || f != cp_scene_f) {
         cp_scene_f = f;
         for (unsigned v = 0; v < 256; v++) {
@@ -8315,7 +8329,7 @@ static void cp_opd_job(void)
             }
         }
     }
-    cp_scene_expose(0);
+    cp_scene_expose(0, CP_DGAIN_LIVE);
     for (unsigned i = 0; i < sizeof(buf); i += 2) {
         stw_le_p(buf + i, 0x2000);
     }
@@ -8560,7 +8574,7 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
         return "strip is not a whole number of pixel pairs";
     }
     buf = g_malloc(p.lb);
-    cp_scene_expose(0);
+    cp_scene_expose(0, CP_DGAIN_LIVE);
     for (uint32_t y = 0; y < p.lines; y++) {
         unsigned sy = cp_scene_isp_y(y, p.lines);
         unsigned kind = cp_scene_row(sy) << 8 | cp_scene_row(sy + 1);
@@ -9237,7 +9251,7 @@ static const char *cp_rc_link10(const uint32_t *wr, const uint32_t *sc, unsigned
     if (width != dw) {
         x0 = core * dw % width;         /* [I] core n writes strip n; a buffer need not be pitch aligned */
     }
-    cp_scene_expose(0);
+    cp_scene_expose(0, CP_DGAIN_MOVIE);
     dst = g_malloc0((size_t)out.lb * dh);
     for (uint32_t y = 0, was = 0; y < dh; y++) {
         uint8_t *line = dst + (size_t)y * out.lb;
@@ -11638,7 +11652,7 @@ static const char *cp_still_write(const uint32_t *regs, const uint32_t *left, un
     }
     cp_scene_frame = frame;
     cp_scene_expose(address_space_ldl_le(&address_space_memory, CP_SGC_VTOTAL, MEMTXATTRS_UNSPECIFIED, NULL) &
-                    0x3FFF);
+                    0x3FFF, 0);
     pix = g_new(uint16_t, p.lb);
     out = g_malloc(2 * (size_t)p.lb);       /* the last encoded line of each Bayer row parity */
     for (uint32_t y = 0; y < p.lines; y++) {
@@ -18065,6 +18079,16 @@ static void cp_set_opd(Object *obj, bool value, Error **errp)
     cp_opd = value;
 }
 
+static bool cp_get_dgain(Object *obj, Error **errp)
+{
+    return cp_dgain;
+}
+
+static void cp_set_dgain(Object *obj, bool value, Error **errp)
+{
+    cp_dgain = value;
+}
+
 static bool cp_get_fopd_events(Object *obj, Error **errp)
 {
     return cp_fopd_events;
@@ -19059,6 +19083,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
                                           "[model] the OPD engine's 99 exposure zones, and picture brightness from "
                                           "the sensor's SHR and gain registers and the lens aperture (with "
                                           "cp-camcore-events) (default: on)");
+    object_class_property_add_bool(oc, "cp-dgain", cp_get_dgain, cp_set_dgain);
+    object_class_property_set_description(oc, "cp-dgain",
+                                          "[model] the body's digital gain (+0x4410 of 0xF3C10000 live view, "
+                                          "0xF3610000 movie) on the pictures; =off: sensor exposure only");
     object_class_property_add_bool(oc, "cp-fopd-events", cp_get_fopd_events, cp_set_fopd_events);
     object_class_property_set_description(oc, "cp-fopd-events",
                                           "[model] focus detection start and end events per live view frame "
