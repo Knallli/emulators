@@ -8680,12 +8680,70 @@ static unsigned cp_scene_row(unsigned y)
  * 0x334880) in the output area named by 0xF35917DC, slots +0x6000 and +0x10000, status 0x1000 for both.  [I] B is a
  * mean, 0x1FFFF at saturation.  [I] the 16-byte colour records at +0x78C are neutral, the other words their
  * mid value 0x2000; [A] A = 14-bit sum of the zone's mean over 64 pixels.
+ *
+ * The same job's EC result block (bvkey): [O] the CP reads eight area sums at +0x10 of a 0x7C byte block whose
+ * address is entry 11 of its own list at CP_OPD_EC_LIST (identical in every run and in the real camera's RAM
+ * dump) and turns each into an area level = gain x sum / (pixels / 4), the pixels from the area's rectangle
+ * (x1, y1, x2, y2 on the detection plane, 8 bytes per area at CP_OPD_AREAS) and the gain byte at CP_OPD_GAIN.
+ * Without them the area levels are zero, the level of an area against the reference reads -13 EV and the
+ * exposure program's key (ExtInfo+0x170) is pulled down by that.  [A] the level scale is the zone's B, the
+ * detection plane is the scene / 6 (the rectangles end at 337 x 229 of 2072 x 1382).
  */
+#define CP_OPD_EC_LIST      0x015B4A48
+#define CP_OPD_AREAS        0x015B4C04
+#define CP_OPD_GAIN         0x015B4B98
+#define CP_OPD_NAREAS       8
+#define CP_OPD_PLANE        6
 #define CP_OPD_ROWS         9
 #define CP_OPD_COLS         11
 #define CP_OPD_ZONES        (CP_OPD_ROWS * CP_OPD_COLS)
 #define CP_OPD_BYTES        0xDBC
 #define CP_OPD_STEP         8           /* [A] sub-sampling of the sensor picture */
+
+/* The eight area sums of the EC result block (see above): sum = level x (pixels / 4) / gain, level = the area's B. */
+static void cp_opd_areas(uint8_t luma[][CP_SCENE_W / CP_OPD_STEP + 1])
+{
+    uint32_t list[2], sums[CP_OPD_NAREAS] = { 0 };
+    uint16_t rect[CP_OPD_NAREAS][4];
+    uint8_t gain;
+
+    if (address_space_read(&address_space_memory, CP_OPD_EC_LIST + 0x58, MEMTXATTRS_UNSPECIFIED, list, 8) !=
+        MEMTX_OK || !list[0] ||
+        address_space_read(&address_space_memory, CP_OPD_AREAS, MEMTXATTRS_UNSPECIFIED, rect, sizeof(rect)) !=
+        MEMTX_OK ||
+        address_space_read(&address_space_memory, CP_OPD_GAIN, MEMTXATTRS_UNSPECIFIED, &gain, 1) != MEMTX_OK ||
+        !gain) {
+        return;
+    }
+    for (unsigned k = 0; k < CP_OPD_NAREAS; k++) {
+        unsigned x1 = le16_to_cpu(rect[k][0]), y1 = le16_to_cpu(rect[k][1]);
+        unsigned x2 = le16_to_cpu(rect[k][2]), y2 = le16_to_cpu(rect[k][3]);
+        uint64_t sum = 0, n = 0;
+
+        if (x2 < x1 || y2 < y1) {
+            continue;
+        }
+        x2 = MIN(x2 + 1, CP_SCENE_W / CP_OPD_PLANE);
+        y2 = MIN(y2 + 1, CP_SCENE_H / CP_OPD_PLANE);
+        for (unsigned y = y1 * CP_OPD_PLANE / CP_OPD_STEP; y < y2 * CP_OPD_PLANE / CP_OPD_STEP; y++) {
+            for (unsigned x = x1 * CP_OPD_PLANE / CP_OPD_STEP; x < x2 * CP_OPD_PLANE / CP_OPD_STEP; x++) {
+                sum += cp_scene_exposed ? cp_scene_lut[luma[y][x]] : luma[y][x];
+                n++;
+            }
+        }
+        if (n) {
+            /* B = mean x 0x1FFFF / 255; pixels / 4 from the rectangle as the CP counts them */
+            uint64_t px4 = (uint64_t)(le16_to_cpu(rect[k][2]) + 1 - x1) * (le16_to_cpu(rect[k][3]) + 1 - y1) >> 2;
+
+            sums[k] = MIN(sum * 0x1FFFF / (255 * n) * px4 / gain, UINT32_MAX);
+        }
+    }
+    for (unsigned k = 0; k < CP_OPD_NAREAS; k++) {
+        sums[k] = cpu_to_le32(sums[k]);
+    }
+    address_space_write(&address_space_memory, le32_to_cpu(list[0]) + 0x10, MEMTXATTRS_UNSPECIFIED, sums,
+                        sizeof(sums));
+}
 
 static void cp_opd_job(void)
 {
@@ -8694,6 +8752,7 @@ static void cp_opd_job(void)
     /* derived from the constant pattern (the moving square stands where it stood at the first job) */
     static uint16_t hist[CP_OPD_ZONES][256];
     static uint32_t pixels[CP_OPD_ZONES];
+    static uint8_t luma[CP_SCENE_H / CP_OPD_STEP + 1][CP_SCENE_W / CP_OPD_STEP + 1];
     uint8_t buf[CP_OPD_BYTES];
     uint32_t base = 0, ok = cpu_to_le32(0x1000);
 
@@ -8710,7 +8769,8 @@ static void cp_opd_job(void)
                 uint8_t c[3];
 
                 cp_scene_rgb(x, y, c);
-                hist[z][(77 * c[0] + 150 * c[1] + 29 * c[2]) >> 8]++;
+                luma[y / CP_OPD_STEP][x / CP_OPD_STEP] = (77 * c[0] + 150 * c[1] + 29 * c[2]) >> 8;
+                hist[z][luma[y / CP_OPD_STEP][x / CP_OPD_STEP]]++;
                 pixels[z]++;
             }
         }
@@ -8738,6 +8798,7 @@ static void cp_opd_job(void)
         address_space_write(&address_space_memory, base + slot[n], MEMTXATTRS_UNSPECIFIED, buf, sizeof(buf));
         address_space_write(&address_space_memory, stat[n], MEMTXATTRS_UNSPECIFIED, &ok, 4);
     }
+    cp_opd_areas(luma);
 }
 
 /*
