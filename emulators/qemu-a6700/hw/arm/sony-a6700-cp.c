@@ -9131,9 +9131,10 @@ static const hwaddr cp_cev_load[] = {   /* load request words of the capture uni
     0xF3830410ULL, 0xF3930410ULL, 0xF3C30410ULL,                        /* CamNrs */
     0xF3830B10ULL, 0xF3930B10ULL, 0xF3C30B10ULL,                        /* CamSig */
     0xF3410410ULL, 0xF3510410ULL, 0xF3C10410ULL,                        /* CamHead */
-    0xF3820410ULL, 0xF3820510ULL, 0xF3920410ULL, 0xF3920510ULL,         /* L1 of CamCore0/1: StartL1 0x76C13A
-                                                                           * writes both, the next start fails
-                                                                           * while bit 0 is still set (0x76C14C) */
+    /* L1 of CamCore0/1 and of CLV: StartL1 0x76C13A writes +0x410 and +0x510, the next start fails while bit 0 of
+     * either is still set (0x76C14C) */
+    0xF3820410ULL, 0xF3820510ULL, 0xF3920410ULL, 0xF3920510ULL,
+    0xF3C20410ULL, 0xF3C20510ULL,
     0xF3481C10ULL, 0xF3481D10ULL, 0xF3481E10ULL, 0xF3481F10ULL,         /* IIF units 0..3 */
     0xF3580410ULL,                                                      /* FopdAf */
     0xF358051CULL, 0xF358055CULL, 0xF358059CULL, 0xF35805DCULL,         /* FopdTrig */
