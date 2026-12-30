@@ -61,6 +61,7 @@
 #include "target/arm/internals.h"
 #include "target/arm/arm-powerctl.h"
 #include "target/arm/multiprocessing.h"
+#include "qemu/a6700-spin.h"
 #include "a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "a6700-layout.h"     /* before any header that calls vmstate_register() */
 #include "a6700-timebase.h"
@@ -15880,6 +15881,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     if (s->rr_slice_ns) {
         cp_rr_slice_start(s->rr_slice_ns);
     }
+    a6700_spin = (A6700Spin){ 0xbd1774, 0x5f976c, 0x33f015e76fc64821ULL };    /* the RTOS delay loop: a fifth of all TBs */
     a6700_timebase_start(&s->tb, "sony-a6700-cp");
     a6700_runctl_start(&s->rc, "sony-a6700-cp");
     if (s->ospi_flash && !s->ospi_model) {

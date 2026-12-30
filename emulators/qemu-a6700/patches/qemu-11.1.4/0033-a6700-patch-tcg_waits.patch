@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Wed, 30 Dec 2026 00:00:00 +0000
+Subject: [PATCH] a6700: TBs that end after a mask change go on without the main loop; wait loops are skipped
+
+---
+ include/qemu/a6700-spin.h      |  39 +++++++++++++++
+ target/arm/tcg/helper-defs.h   |   1 +
+ target/arm/tcg/op_helper.c     | 107 ++++++++++++++++++++++++++++++++++++++++-
+ target/arm/tcg/translate-a64.c |   2 +-
+ target/arm/tcg/translate.c     |  26 +++++++++-
+ target/arm/tcg/translate.h     |   7 +++
+ 6 files changed, 177 insertions(+), 5 deletions(-)
+
+diff --git a/include/qemu/a6700-spin.h b/include/qemu/a6700-spin.h
+new file mode 100644
+index 000000000..990a4929c
+--- /dev/null
++++ b/include/qemu/a6700-spin.h
+@@ -0,0 +1,39 @@
++/*
++ * a6700: wait loops whose iterations cannot differ inside one icount slice are skipped, not executed.  Under -icount
++ * the vCPUs take turns: until a slice ends no other vCPU, timer or device changes what a loop polls.  The skipped
++ * iterations are counted as executed, so the guest state and the icount after the slice are those of the full run.
++ * (A plugin does not see them.)
++ */
++#ifndef QEMU_A6700_SPIN_H
++#define QEMU_A6700_SPIN_H
++
++#include "hw/core/cpu.h"
++
++/*
++ * The delay loop of a T32 firmware: at @pc 7 instructions (18 bytes) that call the A32 leaf at @leaf (5 instructions,
++ * 20 bytes), which returns CNTPCT / 2, and leave when that is above r5:r4 or the word at [r6] is 2.  @sum is the
++ * FNV-1a-64 of the 38 bytes; other code there is not touched.  pc 0: none.
++ */
++typedef struct A6700Spin {
++    uint32_t pc, leaf;
++    uint64_t sum;
++} A6700Spin;
++extern A6700Spin a6700_spin;            /* target/arm/tcg/op_helper.c */
++
++/* instructions this slice still has after the current TB */
++static inline int64_t a6700_spin_left(CPUState *cpu)
++{
++    return (int64_t)cpu->neg.icount_decr.u16.low + cpu->icount_extra;
++}
++
++static inline void a6700_spin_skip(CPUState *cpu, int64_t insns)
++{
++    int64_t left = a6700_spin_left(cpu) - insns;
++    uint16_t low = MIN(0xffff, left);
++
++    assert(insns >= 0 && left >= 0);
++    cpu->icount_extra = left - low;
++    qatomic_set(&cpu->neg.icount_decr.u16.low, low);
++}
++
++#endif
+diff --git a/target/arm/tcg/helper-defs.h b/target/arm/tcg/helper-defs.h
+index 0077aeb4e..d1eac68f9 100644
+--- a/target/arm/tcg/helper-defs.h
++++ b/target/arm/tcg/helper-defs.h
+@@ -55,6 +55,7 @@ DEF_HELPER_2(exception_pc_alignment, noreturn, env, vaddr)
+ DEF_HELPER_1(setend, void, env)
+ DEF_HELPER_2(wfi, void, env, i32)
+ DEF_HELPER_2(wfe, void, env, i32)
++DEF_HELPER_1(a6700_spin, void, env)
+ DEF_HELPER_2(wfit, void, env, i32)
+ DEF_HELPER_2(wfet, void, env, i32)
+ DEF_HELPER_1(yield, void, env)
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+index ace95bf7a..aa37b24c5 100644
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -17,6 +17,8 @@
+  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+  */
+ #include "qemu/osdep.h"
++#include "exec/icount.h"
++#include "qemu/a6700-spin.h"
+ #include "qemu/main-loop.h"
+ #include "cpu.h"
+ #include "exec/target_page.h"
+@@ -579,6 +581,102 @@ static int64_t gt_calc_next_event_stream(CPUARMState *env)
+ }
+ #endif
+ 
++A6700Spin a6700_spin;
++
++#ifndef CONFIG_USER_ONLY
++static const uint8_t *spin_host(CPUARMState *env, vaddr addr, int size, MMUAccessType type)
++{
++    void *host = NULL;
++    int flags;
++
++    if ((addr & ~TARGET_PAGE_MASK) + size > TARGET_PAGE_SIZE) {
++        return NULL;
++    }
++    flags = probe_access_flags(env, addr, size, type, arm_env_mmu_index(env), true, &host, 0);
++    return flags ? NULL : host;
++}
++
++static uint64_t spin_sum(uint64_t sum, const uint8_t *p, int size)
++{
++    while (size--) {
++        sum = (sum ^ *p++) * 0x100000001b3ULL;
++    }
++    return sum;
++}
++#endif
++
++/* Runs in the loop's first TB, the one-instruction call: every register the loop writes is written again below. */
++void HELPER(a6700_spin)(CPUARMState *env)
++{
++#ifndef CONFIG_USER_ONLY
++    CPUState *cs = env_cpu(env);
++    const int insns = 12;
++    int64_t left = a6700_spin_left(cs), passes = left / insns - 1, until;
++    const uint8_t *loop, *leaf, *word;
++    uint64_t limit = (uint64_t)env->regs[5] << 32 | env->regs[4];
++
++    if (!icount_enabled() || passes <= 0 || limit >= INT64_MAX / 64) {
++        return;
++    }
++    loop = spin_host(env, a6700_spin.pc, 18, MMU_INST_FETCH);
++    leaf = spin_host(env, a6700_spin.leaf, 20, MMU_INST_FETCH);
++    word = spin_host(env, env->regs[6], 4, MMU_DATA_LOAD);
++    if (!loop || !leaf || !word || ldl_le_p(word) == 2 ||
++        spin_sum(spin_sum(0xcbf29ce484222325ULL, loop, 18), leaf, 20) != a6700_spin.sum) {
++        return;
++    }
++    /* the pass that reads 2 * (limit + 1) or more leaves; the last two before it are executed */
++    until = (limit + 1) * 2 * gt_cntfrq_period_ns(env_archcpu(env)) - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    passes = MIN(passes, until / icount_to_ns(insns) - 2);
++    if (passes > 0) {
++        a6700_spin_skip(cs, passes * insns);
++    }
++#endif
++}
++
++#ifndef CONFIG_USER_ONLY
++/*
++ * a6700: the wait of a Linux ticket lock or smp_cond_load,
++ *     wfe ; ldaxr[h] Wt, [Xn] ; eor Wd, Wt, Wm, lsr #16 ; cbnz Wd, wfe
++ * with the exclusive monitor armed, so that WFE does not sleep.  While the word holds the value of the last pass every
++ * further pass is the same (qemu/a6700-spin.h).
++ */
++static void wfe_spin(CPUARMState *env)
++{
++    CPUState *cs = env_cpu(env);
++    int64_t left = a6700_spin_left(cs);
++    uint32_t i0, i1, i2, t, val, mon;
++    uint64_t pc = env->pc, addr;
++
++    const uint8_t *p;
++
++    /* the loop, wfe included, in one page that can be fetched */
++    p = icount_enabled() && env->aarch64 && left >= 8 ? spin_host(env, pc - 4, 16, MMU_INST_FETCH) : NULL;
++    if (!p) {
++        return;
++    }
++    i0 = ldl_le_p(p + 4);
++    i1 = ldl_le_p(p + 8);
++    i2 = ldl_le_p(p + 12);
++    t = i0 & 31;
++    if (((i0 & 0xfffffc00) != 0x485ffc00 && (i0 & 0xfffffc00) != 0x885ffc00) ||
++        (i1 & 0xffe0fc00) != 0x4a404000 || (i1 >> 5 & 31) != t || (i0 >> 5 & 31) == 31 || t == 31 ||
++        i2 != (0x35000000 | (0x7ffff & -3) << 5 | (i1 & 31)) || (i1 & 31) == t || (i1 & 31) == (i1 >> 16 & 31) ||
++        (i1 & 31) == (i0 >> 5 & 31) || t == (i0 >> 5 & 31) || t == (i1 >> 16 & 31)) {
++        return;
++    }
++    addr = env->xregs[i0 >> 5 & 31];
++    val = env->xregs[t];
++    mon = val ^ (uint32_t)((i1 >> 16 & 31) == 31 ? 0 : env->xregs[i1 >> 16 & 31]) >> 16;
++    p = spin_host(env, addr, i0 >> 31 ? 4 : 2, MMU_DATA_LOAD);
++    if (!p || env->exclusive_addr != addr || env->exclusive_val != val || !mon || env->xregs[i1 & 31] != mon ||
++        val != (i0 >> 31 ? ldl_le_p(p) : lduw_le_p(p))) {
++        return;
++    }
++    a6700_spin_skip(cs, left & ~3LL);
++}
++#endif
++
+ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
+ {
+ #ifdef CONFIG_USER_ONLY
+@@ -627,6 +725,7 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
+      * an exclusive region as such and return directly.
+      */
+     if (env->exclusive_addr != -1) {
++        wfe_spin(env);
+         return;
+     }
+ 
+@@ -791,9 +890,13 @@ uint32_t HELPER(cpsr_read)(CPUARMState *env)
+ 
+ void HELPER(cpsr_write)(CPUARMState *env, uint32_t val, uint32_t mask)
+ {
++    uint32_t old = env->uncached_cpsr;
++
+     cpsr_write(env, val, mask, CPSRWriteByInstr);
+-    /* TODO: Not all cpsr bits are relevant to hflags.  */
+-    arm_rebuild_hflags(env);
++    /* a6700: the flags and the interrupt masks are not in hflags; what is lies in the uncached bits */
++    if (old != env->uncached_cpsr) {
++        arm_rebuild_hflags(env);
++    }
+ }
+ 
+ /* Write the CPSR for a 32-bit exception return */
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index 860647529..8d05b0b79 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -11257,7 +11257,7 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             gen_a64_update_pc(dc, 4);
+             /* fall through */
+         case DISAS_EXIT:
+-            tcg_gen_exit_tb(NULL, 0);
++            gen_exit_or_goto_ptr();
+             break;
+         case DISAS_UPDATE_NOCHAIN:
+             gen_a64_update_pc(dc, 4);
+diff --git a/target/arm/tcg/translate.c b/target/arm/tcg/translate.c
+index 8ebfc6cea..b5dccda78 100644
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -22,6 +22,7 @@
+ #include "qemu/osdep.h"
+ 
+ #include "translate.h"
++#include "qemu/a6700-spin.h"
+ #include "translate-a32.h"
+ #define TCG_ADDRESS_BITS 32
+ #include "tcg/tcg-op-mem.h"
+@@ -1312,6 +1313,18 @@ static void gen_goto_ptr(void)
+     tcg_gen_lookup_and_goto_ptr();
+ }
+ 
++void gen_exit_or_goto_ptr(void)
++{
++    TCGv_i32 pending = tcg_temp_new_i32();
++    TCGLabel *leave = gen_new_label();
++
++    tcg_gen_ld_i32(pending, tcg_env, offsetof(ARMCPU, parent_obj.interrupt_request) - offsetof(ARMCPU, env));
++    tcg_gen_brcondi_i32(TCG_COND_NE, pending, 0, leave);
++    tcg_gen_lookup_and_goto_ptr();
++    gen_set_label(leave);
++    tcg_gen_exit_tb(NULL, 0);
++}
++
+ /* This will end the TB but doesn't guarantee we'll return to
+  * cpu_loop_exec. Any live exit_requests will be processed as we
+  * enter the next TB.
+@@ -6713,6 +6726,11 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+         return;
+     }
+ 
++    if (unlikely(a6700_spin.pc && pc == a6700_spin.pc && dc->base.num_insns == 1)) {
++        /* a6700: a known wait loop begins here (a6700-spin.h); the helper reads the clock */
++        translator_io_start(&dc->base);
++        gen_helper_a6700_spin(tcg_env);
++    }
+     dc->pc_curr = pc;
+     insn = arm_lduw_code(env, &dc->base, pc, dc->sctlr_b);
+     is_16bit = thumb_insn_is_16bit(dc, dc->base.pc_next, insn);
+@@ -6898,8 +6916,12 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             gen_update_pc(dc, curr_insn_len(dc));
+             /* fall through */
+         default:
+-            /* indicate that the hash table must be used to find the next TB */
+-            tcg_gen_exit_tb(NULL, 0);
++            if (arm_dc_feature(dc, ARM_FEATURE_M)) {
++                /* indicate that the hash table must be used to find the next TB */
++                tcg_gen_exit_tb(NULL, 0);
++            } else {
++                gen_exit_or_goto_ptr();
++            }
+             break;
+         case DISAS_NORETURN:
+             /* nothing more to generate */
+diff --git a/target/arm/tcg/translate.h b/target/arm/tcg/translate.h
+index a3d03159a..d27c3abf5 100644
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -368,6 +368,13 @@ static inline int curr_insn_len(DisasContext *s)
+ /* CPU state was modified dynamically; no need to exit, but do not chain. */
+ #define DISAS_UPDATE_NOCHAIN  DISAS_TARGET_10
+ 
++/*
++ * a6700: end of a TB after which an interrupt may have become deliverable (MSR of the masks, ERET, an I/O system
++ * register): only a pending one needs the main loop; exit_request and the end of the icount budget are seen by the
++ * next TB's own check.  The exit costs three times the lookup.
++ */
++void gen_exit_or_goto_ptr(void);
++
+ void a64_translate_init(void);
+ void gen_a64_update_pc(DisasContext *s, int64_t diff);
+ extern const TranslatorOps aarch64_translator_ops;
