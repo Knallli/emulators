@@ -28,9 +28,15 @@
 #define AV_F2_8           0x1300
 #define AV_F22            0x1900
 #define FOCAL_01MM        350
-#define FOCUS_MIN         0x1300
-#define FOCUS_MAX         0x1900
-#define FOCUS_MID         0x1600
+/*
+ * [A] The focus range: 263 depth units of the CP's own depth 2 (our item 0x08/0x09 are zero, so the CP falls back to
+ * 2), centred on the start position.  [O] the real lens in the 2026-12-13 dump spans 1053 units at depth 4 = 263
+ * depth units; the CP rates the room towards the limit in depth units (0x9C243E: below 20 slow, below 160 medium,
+ * else fast speed class), so a range of the real count gives the real lens's medium class and its speed code.
+ */
+#define FOCUS_MIN         0x1579
+#define FOCUS_MAX         0x1787
+#define FOCUS_MID         0x1680
 #define FOCUS_STEP        0x30      /* [A] drive per V (moves to a position) */
 /*
  * The scan of 0x1F moves SPEED x DEPTH / 2 per sensor frame [I]: the CP builds the lead-in of the scan with that
