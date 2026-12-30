@@ -4228,6 +4228,8 @@ static void a6700_apaudio_results(A6700ApAudio *a)
     a->nres -= n;
 }
 
+static void a6700_apaudio_encode(A6700ApAudio *a, bool last);
+
 static void a6700_apaudio_command(A6700ApAudio *a, const uint8_t *c, uint32_t id)
 {
     switch (id) {
@@ -4285,6 +4287,14 @@ static void a6700_apaudio_command(A6700ApAudio *a, const uint8_t *c, uint32_t id
         break;
     }
     case 0x43:
+        /*
+         * [O host] bit 31 of an AAUG entry's first word is the end flag (av-cam 0x14a52c): the host's AU pop then
+         * builds an end AINFO and raises the audio stop completion. The host consumes an entry only while the ES write
+         * pointer moved (0x28ddf4), so the flag sits on a last AU that has data [O]. [I] it is the AU holding the PCM
+         * that is left in the ring when STOP arrives, padded with zeros.
+         */
+        a6700_apaudio_encode(a, false);
+        a6700_apaudio_encode(a, true);
         a->started = false;
         break;
     case 0x07: case 0x23: case 0x35: case 0x38: case 0x45: case 0x46:
@@ -4296,7 +4306,7 @@ static void a6700_apaudio_command(A6700ApAudio *a, const uint8_t *c, uint32_t id
     a6700_apaudio_post(a, id + 1);
 }
 
-static void a6700_apaudio_encode(A6700ApAudio *a)
+static void a6700_apaudio_encode(A6700ApAudio *a, bool last)
 {
     uint8_t *au = g_malloc(a->au_bytes), ent[0x20];
     uint32_t wp = a6700_apaudio_ld(a, 0), n = 0;
@@ -4308,13 +4318,16 @@ static void a6700_apaudio_encode(A6700ApAudio *a)
         uint32_t aug_next = a->wp_aug + 0x20 >= a->aug + a->aug_size ? a->aug : a->wp_aug + 0x20;
         uint32_t first;
 
-        if (avail < a->au_bytes || es_free <= a->au_bytes || aug_next == a6700_apaudio_ld(a, 0x10)) {
+        uint32_t got = MIN(avail, a->au_bytes);
+
+        if ((avail < a->au_bytes && !last) || es_free <= a->au_bytes || aug_next == a6700_apaudio_ld(a, 0x10)) {
             break;
         }
         first = MIN(a->au_bytes, a->pcm + a->pcm_size - a->rp);
         address_space_read(&address_space_memory, A6700_APSABIN_DRAM + a->rp, MEMTXATTRS_UNSPECIFIED, au, first);
         address_space_read(&address_space_memory, A6700_APSABIN_DRAM + a->pcm, MEMTXATTRS_UNSPECIFIED,
                            au + first, a->au_bytes - first);
+        memset(au + got, 0, a->au_bytes - got);
         if (a->type == 6 && a->sbytes == 2) {
             for (uint32_t k = 0; k + 2 <= a->au_bytes; k += 2) {
                 uint8_t t = au[k];
@@ -4323,7 +4336,7 @@ static void a6700_apaudio_encode(A6700ApAudio *a)
                 au[k + 1] = t;
             }
         }
-        a->rp += a->au_bytes;
+        a->rp += got;
         if (a->rp >= a->pcm + a->pcm_size) {
             a->rp -= a->pcm_size;
         }
@@ -4332,6 +4345,7 @@ static void a6700_apaudio_encode(A6700ApAudio *a)
         address_space_write(&address_space_memory, A6700_APSABIN_DRAM + a->es, MEMTXATTRS_UNSPECIFIED,
                             au + first, a->au_bytes - first);
         memset(ent, 0, sizeof(ent));
+        stl_le_p(ent, last ? 1u << 31 : 0);
         stq_le_p(ent + 4, a->sample);
         stl_le_p(ent + 0x10, a->wp_es);
         stl_le_p(ent + 0x14, a->au_bytes);
@@ -4343,6 +4357,9 @@ static void a6700_apaudio_encode(A6700ApAudio *a)
         a->wp_aug = aug_next;
         a->sample += a->au_samples;
         n++;
+        if (last) {
+            break;
+        }
     }
     if (n) {
         a6700_apaudio_st(a, 0x20, a->rp);
@@ -4376,7 +4393,7 @@ static void a6700_apaudio_bell(A6700Sabin *s, uint32_t value)
         }
         a6700_apaudio_st(a, 0x100, 0);
     }
-    a6700_apaudio_encode(a);
+    a6700_apaudio_encode(a, false);
     a6700_apaudio_results(a);
 }
 
