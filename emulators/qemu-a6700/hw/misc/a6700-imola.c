@@ -43,6 +43,7 @@
 #include "exec/address-spaces.h"
 #include "hw/irq.h"
 #include "a6700-imola.h"
+#include "a6700-imola-avc.h"
 #include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 
 #define IMOLA_CHANNELS   8
@@ -65,12 +66,36 @@
 #define IMOLA_REPLY_ERR  0x00000001u   /* [A] low 16 bits nonzero = error; the codes are not decoded [U] */
 #define IMOLA_AVAIL      1             /* [A] free command buffers: 1..255 pass both checks of the driver (124a8b8, 124d514) */
 #define IMOLA_QUEUE      16
+#define IMOLA_CMD_START  0x1e
+#define IMOLA_CMD_PIC    0x1f
+#define IMOLA_CMD_STOP   0x21
+#define IMOLA_MSG_START_DONE 0
+#define IMOLA_MSG_FMCRX_DONE 1
+#define IMOLA_MSG_BSO_DONE   2
+#define IMOLA_MSG_STOP_DONE  3
+#define IMOLA_CODEC_AVC  1             /* [O] the codec parameter block layout the logger picks (121e788) */
+#define IMOLA_START_NS   (1 * SCALE_MS)    /* [A] start done after the command */
+#define IMOLA_PIC_NS     (2 * SCALE_MS)    /* [A] picture done after the command */
+#define IMOLA_NAL_INFO   0x4c          /* [O] size of the nal_info block (1223590) */
 
 typedef struct {
     uint64_t due;
     uint8_t mbox;
     uint8_t msg[IMOLA_MSG_SIZE];
 } ImolaEvent;
+
+/* One encoder channel (command 0x0f), and its running sequence (0x1e .. 0x21). */
+typedef struct {
+    uint8_t codec;
+    uint16_t hsize, vsize;
+    uint32_t es_base, es_size;          /* the ES buffer: core view of the address, size */
+    bool started;
+    uint8_t seq;
+    ImolaAvc avc;
+    uint32_t period;                    /* an IDR every this many pictures, 0 = the first only [A] */
+    uint64_t pts0;
+    uint32_t es_wp, pic, since_idr, idr_count;
+} ImolaCh;
 
 typedef struct {
     MemoryRegion core, mbox;
@@ -80,6 +105,7 @@ typedef struct {
     uint8_t ch_used;                    /* encoder channel ids 1..7 in use (bit = id) */
     ImolaEvent queue[IMOLA_QUEUE];      /* events waiting for their guest time, in order */
     unsigned queued;
+    ImolaCh ch[IMOLA_CHANNELS];
     uint32_t core_regs[0x2000 / 4];
     uint32_t mbox_regs[0x1000 / 4];
     bool irq_level;
@@ -189,6 +215,19 @@ static void imola_queue(A6700Imola *s, int mbox, const uint8_t *msg, uint64_t de
     }
 }
 
+static void imola_event(A6700Imola *s, int mbox, unsigned id, uint8_t type, uint8_t seq, uint16_t pic,
+                        const uint8_t *tail, uint64_t delay)
+{
+    uint8_t msg[IMOLA_MSG_SIZE] = { mbox, id, type, 0 };
+
+    msg[8] = seq;
+    stw_le_p(msg + 0xa, pic);
+    if (tail) {
+        memcpy(msg + 0x10, tail, 16);
+    }
+    imola_queue(s, mbox, msg, delay);
+}
+
 static void imola_init_done(A6700Imola *s)
 {
     uint8_t msg[IMOLA_MSG_SIZE] = { [2] = IMOLA_MSG_INIT_DONE };
@@ -202,18 +241,191 @@ static bool imola_known(uint8_t code)
            (code >= 0x28 && code <= 0x30) || code == 0x36 || code == 0x46;
 }
 
+static bool imola_ch_open(A6700Imola *s, unsigned id)
+{
+    return id >= 1 && id < IMOLA_CHANNELS && (s->ch_used & (1u << id));
+}
+
+/* 0x0f: keep what the encoder needs of the channel. [O] offsets: 269110 (sizes, codec), 0x58/0x60 = the ES buffer */
+static void imola_ch_create(A6700Imola *s, unsigned id, const uint8_t *cmd)
+{
+    ImolaCh *c = &s->ch[id];
+
+    memset(c, 0, sizeof(*c));
+    c->hsize = lduw_le_p(cmd + 0x18);
+    c->vsize = lduw_le_p(cmd + 0x1a);
+    c->codec = cmd[0x1e];
+    c->es_base = ldq_le_p(cmd + 0x58);
+    c->es_size = ldl_le_p(cmd + 0x60);
+}
+
+/* 0x1e: the size, profile, level and frame rate of the sequence from the firmware's own start parameters. */
+static uint32_t imola_enc_start(A6700Imola *s, int mbox, const uint8_t *cmd)
+{
+    unsigned id = cmd[8];
+    uint32_t bba = ldq_le_p(cmd + 0x18), cpa = ldq_le_p(cmd + 0x20);
+    uint8_t bb[0x30], cp[0x60];
+    ImolaCh *c;
+    ImolaAvc *a;
+
+    if (!imola_ch_open(s, id) || !imola_ram_ok(bba, sizeof(bb)) || !imola_ram_ok(cpa, sizeof(cp))) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: start: channel %u or its parameter blocks are not usable\n", id);
+        return IMOLA_REPLY_ERR;
+    }
+    c = &s->ch[id];
+    address_space_read(&address_space_memory, IMOLA_DRAM + bba, MEMTXATTRS_UNSPECIFIED, bb, sizeof(bb));
+    address_space_read(&address_space_memory, IMOLA_DRAM + cpa, MEMTXATTRS_UNSPECIFIED, cp, sizeof(cp));
+    if (cp[0] != IMOLA_CODEC_AVC) {
+        qemu_log_mask(LOG_UNIMP, "a6700-imola: start: codec %u has no stream writer (only AVC), no pictures\n", cp[0]);
+        return IMOLA_REPLY_ERR;
+    }
+    a = &c->avc;
+    a->width = ldl_le_p(bb + 0xc);
+    a->height = ldl_le_p(bb + 0x10);
+    if (!a->width || !a->height) {
+        a->width = c->hsize;            /* [A] the channel's size when the baseband gives none */
+        a->height = c->vsize;
+    }
+    /* [A] profile_idc and level_idc as they are; a value no decoder knows becomes High 5.1 */
+    a->profile = cp[0x23];
+    a->level = cp[0x24];
+    if (!(a->profile == 66 || a->profile == 77 || a->profile == 88 || a->profile >= 100) || a->level < 10) {
+        a->profile = 100;
+        a->level = 51;
+    }
+    a->nuit = lduw_le_p(cp + 0x42);
+    a->timescale = ldl_le_p(cp + 0x44);
+    if (!imola_avc_valid(a)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: start: %ux%u, tick %u/%u is not a stream the writer can code\n",
+                      a->width, a->height, a->nuit, a->timescale);
+        return IMOLA_REPLY_ERR;
+    }
+    c->period = lduw_le_p(cp + 0x1e) ? lduw_le_p(cp + 0x1e) : lduw_le_p(cp + 0x1c);   /* Nd, else N [A] */
+    c->pts0 = ((uint64_t)(uint32_t)ldl_le_p(cp + 4) << 32 | (uint32_t)ldl_le_p(cp + 8)) ?: 90000;
+    c->es_wp = c->pic = c->since_idr = c->idr_count = 0;
+    c->started = true;
+    c->seq = cmd[9];
+    imola_event(s, mbox, id, IMOLA_MSG_START_DONE, c->seq, 0, NULL, IMOLA_START_NS);
+    return IMOLA_REPLY_DONE;
+}
+
+/* 0x1f: one access unit into the ES buffer, its nal_info, then the two picture events. */
+static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
+{
+    unsigned id = cmd[8];
+    uint32_t nal_info = ldq_le_p(cmd + 0x68), nal_btm = ldq_le_p(cmd + 0x70);
+    uint16_t pic_id = lduw_le_p(cmd + 0xa);
+    bool stop = cmd[0xc];
+    ImolaCh *c = &s->ch[id & 7];
+    uint8_t *au = NULL, info[IMOLA_NAL_INFO] = { 0 };
+    size_t slice_cap, head = 0, slice = 0, a_head, a_slice;
+    uint32_t wp;
+    uint64_t pts;
+    bool idr;
+
+    if (!imola_ch_open(s, id) || !c->started || (uint64_t)c->es_base + c->es_size > 0x100000000ULL ||
+        !imola_ram_ok(nal_info, IMOLA_NAL_INFO) ||
+        (nal_btm && !imola_ram_ok(nal_btm, IMOLA_NAL_INFO))) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: picture: channel %u not started or nal_info unusable\n", id);
+        return IMOLA_REPLY_ERR;
+    }
+    idr = !c->pic || (c->period && c->since_idr + 1 >= c->period);
+    slice_cap = imola_avc_slice_max(&c->avc);
+    au = g_malloc(IMOLA_AVC_HEADERS_MAX + slice_cap);
+    if (idr) {
+        head = imola_avc_headers(&c->avc, au, IMOLA_AVC_HEADERS_MAX);
+    }
+    slice = imola_avc_slice(&c->avc, idr, c->idr_count, idr ? 0 : c->since_idr + 1, au + head, slice_cap);
+    a_head = (head + 63) & ~(size_t)63;
+    a_slice = (slice + 63) & ~(size_t)63;
+    wp = c->es_wp;
+    if ((idr && !head) || !slice || a_head + a_slice > c->es_size) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: picture: the access unit (%zu + %zu bytes) does not fit the ES buffer of %u\n",
+                      head, slice, c->es_size);
+        g_free(au);
+        return IMOLA_REPLY_ERR;
+    }
+    if (wp + a_head + a_slice > c->es_size) {
+        wp = 0;                         /* the unit goes in whole: wrap to the start [A] */
+    }
+    if (!imola_ram_ok(c->es_base + wp, a_head + slice)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: picture: the ES buffer 0x%x + 0x%x is not RAM\n", c->es_base, wp);
+        g_free(au);
+        return IMOLA_REPLY_ERR;
+    }
+    if (head) {
+        address_space_write(&address_space_memory, IMOLA_DRAM + c->es_base + wp, MEMTXATTRS_UNSPECIFIED, au, head);
+    }
+    address_space_write(&address_space_memory, IMOLA_DRAM + c->es_base + wp + a_head, MEMTXATTRS_UNSPECIFIED,
+                        au + head, slice);
+    g_free(au);
+    c->es_wp = wp + a_head + a_slice;
+    if (idr) {
+        c->since_idr = 0;
+        c->idr_count++;
+    } else {
+        c->since_idr++;
+    }
+
+    /* [I] the record is the 6400's access unit record moved by 0x10 (2.3 of sw/recording.md): PTS, DTS, ids, flags */
+    pts = c->pts0 + (uint64_t)c->pic * 180000 * c->avc.nuit / c->avc.timescale;
+    stl_le_p(info + 0, head ? wp : 0);
+    stl_le_p(info + 4, head);
+    stl_le_p(info + 8, wp + a_head);
+    stl_le_p(info + 0xc, slice);
+    stl_le_p(info + 0x18, pts >> 32);
+    stl_le_p(info + 0x1c, pts);
+    stl_le_p(info + 0x20, pts >> 32);   /* no B pictures: DTS = PTS [A] */
+    stl_le_p(info + 0x24, pts);
+    info[0x39] = info[0x3d] = idr;      /* SPS / PPS id 0, one each with an IDR */
+    stw_le_p(info + 0x40, (idr ? (c->pic ? 1 : 3) : ((2 << 3) | 4)) | (stop ? 0x40 : 0));
+    address_space_write(&address_space_memory, IMOLA_DRAM + nal_info, MEMTXATTRS_UNSPECIFIED, info, sizeof(info));
+    if (nal_btm) {
+        memset(info, 0, sizeof(info));  /* no second field */
+        address_space_write(&address_space_memory, IMOLA_DRAM + nal_btm, MEMTXATTRS_UNSPECIFIED, info, sizeof(info));
+    }
+    c->pic++;
+    c->seq = cmd[9];
+    {
+        uint8_t tail[16] = { 0 };
+
+        imola_event(s, mbox, id, IMOLA_MSG_FMCRX_DONE, c->seq, pic_id, NULL, IMOLA_PIC_NS);
+        stl_le_p(tail, nal_info);       /* [O] the events return the command's addresses */
+        stl_le_p(tail + 8, nal_btm);
+        imola_event(s, mbox, id, IMOLA_MSG_BSO_DONE, c->seq, pic_id, tail, IMOLA_PIC_NS);
+    }
+    if (stop) {
+        imola_event(s, mbox, id, IMOLA_MSG_STOP_DONE, c->seq, 0, NULL, IMOLA_PIC_NS);
+        c->started = false;
+    }
+    return IMOLA_REPLY_DONE;
+}
+
+static uint32_t imola_enc_stop(A6700Imola *s, int mbox, const uint8_t *cmd)
+{
+    unsigned id = cmd[8];
+
+    if (!imola_ch_open(s, id) || !s->ch[id].started) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: stop: channel %u is not started\n", id);
+        return IMOLA_REPLY_ERR;
+    }
+    s->ch[id].started = false;
+    imola_event(s, mbox, id, IMOLA_MSG_STOP_DONE, cmd[9], 0, NULL, IMOLA_START_NS);
+    return IMOLA_REPLY_DONE;
+}
+
 static void imola_command(A6700Imola *s, int ch)
 {
     uint32_t area = s->core_regs[0x90 / 4] + IMOLA_HEADER;
     uint32_t buf = imola_ldl(area + 0x1c + 8 * ch);
-    uint8_t cmd[0x24] = { 0 };
+    uint8_t cmd[IMOLA_MSG_SIZE] = { 0 };
     uint32_t reply;
 
     address_space_read(&address_space_memory, IMOLA_DRAM + buf, MEMTXATTRS_UNSPECIFIED, cmd, sizeof(cmd));
     if (s->logged < 64) {
-        char hex[3 * sizeof(cmd) + 1];
+        char hex[3 * 0x24 + 1];
 
-        for (int i = 0; i < sizeof(cmd); i++) {
+        for (int i = 0; i < 0x24; i++) {
             snprintf(hex + 3 * i, 4, " %02x", cmd[i]);
         }
         s->logged++;
@@ -244,10 +456,18 @@ static void imola_command(A6700Imola *s, int ch)
             reply = IMOLA_REPLY_ERR;
         } else {
             s->ch_used |= 1u << id;
+            imola_ch_create(s, id, cmd);
             reply = id << 16;
         }
     } else if (cmd[1] == IMOLA_CMD_REMOVE) {
         s->ch_used &= ~(1u << (cmd[8] & 7));
+        s->ch[cmd[8] & 7].started = false;
+    } else if (cmd[1] == IMOLA_CMD_START) {
+        reply = imola_enc_start(s, ch, cmd);
+    } else if (cmd[1] == IMOLA_CMD_PIC) {
+        reply = imola_enc_picture(s, ch, cmd);
+    } else if (cmd[1] == IMOLA_CMD_STOP) {
+        reply = imola_enc_stop(s, ch, cmd);
     } else if (cmd[1] == IMOLA_CMD_AVAIL) {
         /* [O] low byte = free command buffers, bit 17 = status (12233e4); a channel that is not open is an error */
         reply = IMOLA_REPLY_DONE | ((s->ch_used >> (cmd[8] & 7)) & 1 ? IMOLA_AVAIL : 1u << 17);

@@ -38,6 +38,7 @@ hw/misc/a6700-aspi.c hw/misc/a6700-aspi.c
 hw/misc/a6700-aspi.h hw/misc/a6700-aspi.h
 hw/misc/a6700-imola.c hw/misc/a6700-imola.c
 hw/misc/a6700-imola.h hw/misc/a6700-imola.h
+hw/misc/a6700-imola-avc.h hw/misc/a6700-imola-avc.h
 hw/misc/a6700-sabin.h hw/misc/a6700-sabin.h
 hw/misc/a6700-cpaudio.h hw/misc/a6700-cpaudio.h
 hw/arm/sony-a6700-darwin.c hw/arm/sony-a6700-darwin.c
