@@ -325,6 +325,16 @@ static void lens_block(const A6700LensProto *s, unsigned bit, uint8_t *p)
         lens_put16(p + 0, FOCUS_DEPTH);
         lens_put16(p + 7, s->focus);
         break;
+    case 0x45:
+        /*
+         * [O] the iris as it stands: the CP (LIF::UpdateCaptureStatus) takes +0, +2, +4 and +5 and lets a shot after a
+         * half press start once +0 less +5 equals the aperture code it asked for (0x3206C4, which otherwise gives up
+         * after 120 V); in the real camera's RAM dump the two are equal.  [I] +0 and +2 are aperture codes and +5 is
+         * how far the reported one is from the asked one.  [A] the iris moves at once, so +5 is 0.
+         */
+        lens_put16(p + 0, s->av);
+        lens_put16(p + 2, s->av);
+        break;
     case 0x47:                  /* aperture limits */
         lens_put16(p + 0, AV_F2_8);
         lens_put16(p + 2, AV_F22);
