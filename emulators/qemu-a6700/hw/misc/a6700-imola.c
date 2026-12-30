@@ -408,6 +408,13 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
     }
     address_space_write(&address_space_memory, IMOLA_DRAM + c->es_base + wp + a_head, MEMTXATTRS_UNSPECIFIED,
                         au + head, slice);
+    /* [O] libmpr reads each parameter set at head + the lengths before it: per-set u16 bytes with the 4-byte prefix. */
+    for (size_t i = 0; i + 6 <= head; i += 4 + ldl_be_p(au + i)) {
+        int type = hevc ? (au[i + 4] >> 1) & 0x3f : au[i + 4] & 0x1f;
+        int at = type == 32 ? 0x36 : type == 33 || type == 7 ? 0x3a : 0x3e;
+
+        stw_le_p(info + at, 4 + ldl_be_p(au + i));
+    }
     g_free(au);
     c->es_wp = wp + a_head + a_slice;
     if (idr) {
