@@ -8442,6 +8442,99 @@ static bool cp_opd = true;
 static bool cp_scene_exposed;           /* the three below follow the registers; derived, any value restores */
 static double cp_scene_f;
 static uint8_t cp_scene_lut[256];
+static uint8_t cp_scene_pic[256];       /* the picture's level of pattern value v: the exposure, then the unit's curve */
+static unsigned cp_scene_pic_unit;      /* the unit that cp_scene_pic was built for */
+
+/*
+ * The picture processor's tone curve (PQD gamma), read from the registers the firmware programs [O, int-mf-1,
+ * int-mf-2, int-rec-1, int-af-1: CamCore pages 0xF3C3B000 (live unit) and 0xF3A3B000 (movie unit), both 0xF3x3A000
+ * pages carry the same layout].  [O] +0xD00: 128 words, 17 bits, 0x20000 = 1.0; +0xC0C..+0xC38: 12 words, the
+ * shift of each octave segment; +0xC40: the output at input 0.  [I] the knots are the firmware's own: input 16 bit
+ * (0xFFFF = sensor saturation), segment 0 covers [0, 0x20), segment i [0x20 << (i - 1), 0x20 << i) with 2^shift
+ * equal steps, in all 128 knots; entry n is the output at knot n + 1; between knots it is linear and beyond the last
+ * knot it stays [A].  The statistics of the OPD stay before the curve [I]: the firmware's reference for a Log
+ * profile (0x380 of 0xFFFF) is the Log curve's own middle grey, 0.41 of its output.  A unit whose table was never
+ * written (all zero) is a linear curve.  RAW stays linear.
+ */
+#define CP_GAMMA_LIVE       0xF3C3B000ULL
+#define CP_GAMMA_MOVIE      0xF3A3B000ULL
+#define CP_GAMMA_KNOTS      128
+
+typedef struct CpGamma {
+    uint32_t word[CP_GAMMA_KNOTS + 14];     /* the registers as read: table, then +0xC0C..+0xC40 */
+    uint32_t x[CP_GAMMA_KNOTS + 1], y[CP_GAMMA_KNOTS + 1];
+    bool valid;
+} CpGamma;
+
+static CpGamma cp_gamma[2];
+
+/* Read the unit's curve; true when it differs from the one held. */
+static bool cp_gamma_sync(unsigned unit)
+{
+    CpGamma *g = &cp_gamma[unit];
+    hwaddr base = unit ? CP_GAMMA_MOVIE : CP_GAMMA_LIVE;
+    uint32_t w[CP_GAMMA_KNOTS + 14];
+    unsigned n;
+
+    if (address_space_read(&address_space_memory, base + 0xD00, MEMTXATTRS_UNSPECIFIED, w,
+                           4 * CP_GAMMA_KNOTS) != MEMTX_OK ||
+        address_space_read(&address_space_memory, base + 0xC0C, MEMTXATTRS_UNSPECIFIED, w + CP_GAMMA_KNOTS, 56) !=
+        MEMTX_OK) {
+        return false;
+    }
+    if (!memcmp(w, g->word, sizeof(w))) {
+        return false;
+    }
+    memcpy(g->word, w, sizeof(w));
+    g->valid = w[CP_GAMMA_KNOTS - 1] != 0;
+    g->x[0] = 0;
+    g->y[0] = le32_to_cpu(w[CP_GAMMA_KNOTS + 13]);
+    n = 1;
+    for (unsigned i = 0; i < 12 && n <= CP_GAMMA_KNOTS; i++) {
+        uint32_t seg = (i ? 0x20u << (i - 1) : 0x20u), start = i ? seg : 0;
+        unsigned shift = MIN(le32_to_cpu(w[CP_GAMMA_KNOTS + i]), 5u);
+
+        for (unsigned k = 1; k <= 1u << shift && n <= CP_GAMMA_KNOTS; k++, n++) {
+            g->x[n] = MIN(start + k * (seg >> shift), 0xFFFFu);
+        }
+    }
+    for (n = 1; n <= CP_GAMMA_KNOTS; n++) {
+        g->y[n] = le32_to_cpu(w[n - 1]);
+    }
+    return true;
+}
+
+/* The curve's output, 0x20000 = 1.0, at a linear input of 0..1. */
+static double cp_gamma_eval(unsigned unit, double in)
+{
+    const CpGamma *g = &cp_gamma[unit];
+    double x = in * 65535.0;
+    unsigned lo = 0, hi = CP_GAMMA_KNOTS;
+
+    if (!g->valid) {
+        return in * 131072.0;
+    }
+    if (x >= g->x[CP_GAMMA_KNOTS]) {
+        return g->y[CP_GAMMA_KNOTS];
+    }
+    while (hi - lo > 1) {
+        unsigned mid = (lo + hi) / 2;
+
+        if (g->x[mid] <= x) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return g->y[lo] + ((double)g->y[hi] - g->y[lo]) * (x - g->x[lo]) / (g->x[hi] - g->x[lo]);
+}
+
+/* 8-bit picture level of a linear input of 0..1 through the unit's curve. */
+static uint8_t cp_gamma_level(unsigned unit, double in)
+{
+    return MIN(cp_gamma_eval(unit, MIN(in, 1.0)) * 255.0 / 131072.0 + 0.5, 255.0);
+}
+
 /* what the running live view sensor frame uses; units 0: nothing latched, the registers count as they are */
 static struct { double units, next_units, gain, live, movie; } cp_scene_live;
 
@@ -8486,7 +8579,8 @@ static void cp_scene_latch(uint32_t v, bool restart)
 static void cp_scene_expose(unsigned still_v, hwaddr dgain)
 {
     const uint8_t *r = cp_p2s ? cp_p2s->sreg : NULL;
-    unsigned shr;
+    unsigned shr, unit;
+    bool curve;
     double f, g = 1.0;
 
     if (!cp_opd || !r || !cp_p2s->svalid[0x16] || !cp_p2s->svalid[0x2E]) {
@@ -8504,7 +8598,9 @@ static void cp_scene_expose(unsigned still_v, hwaddr dgain)
         f = MAX(cp_scene_live_units(r), 1.0) * cp_scene_gain(r);
     }
     f *= g / CP_OPD_SCENE / pow(2.0, (a6700_lens_aperture() - 0x1000) / 256.0);
-    if (!cp_scene_exposed || f != cp_scene_f) {
+    unit = dgain == CP_DGAIN_MOVIE;
+    curve = cp_gamma_sync(unit);
+    if (!cp_scene_exposed || f != cp_scene_f || curve || unit != cp_scene_pic_unit) {
         static unsigned logged;
 
         if (logged++ < 3000) {      /* integration run only, not for main */
@@ -8513,15 +8609,17 @@ static void cp_scene_expose(unsigned still_v, hwaddr dgain)
                     r[0x12] | r[0x13] << 8, shr, r[0x2D] & 1, r[0x2E] | (r[0x2F] & 0xF) << 8, g, f);
         }
         cp_scene_f = f;
+        cp_scene_pic_unit = unit;
         for (unsigned v = 0; v < 256; v++) {
             cp_scene_lut[v] = MIN(v * f + 0.5, 255.0);
+            cp_scene_pic[v] = cp_gamma_level(unit, v * f / 255.0);
         }
         cp_scene_exposed = true;
     }
 }
 
-/* 8-bit R, G, B of the pattern at one sensor position. */
-static void cp_scene_rgb(unsigned x, unsigned y, uint8_t c[3])
+/* 8-bit R, G, B of the pattern at one sensor position, before the exposure. */
+static void cp_scene_pat(unsigned x, unsigned y, uint8_t c[3])
 {
     static const uint8_t bar[8] = { 7, 6, 3, 2, 5, 4, 1, 0 };     /* bit 2 R, bit 1 G, bit 0 B */
     bool mark = (x >= 32 && x < 64 && y >= 32 && y < 224) || (x >= 32 && x < 160 && y >= 192 && y < 224);
@@ -8546,6 +8644,12 @@ static void cp_scene_rgb(unsigned x, unsigned y, uint8_t c[3])
     } else {
         c[0] = c[1] = c[2] = x * 255 / (CP_SCENE_W - 1);
     }
+}
+
+/* The same after the exposure (the RAW's and the statistics' linear light). */
+static void cp_scene_rgb(unsigned x, unsigned y, uint8_t c[3])
+{
+    cp_scene_pat(x, y, c);
     if (cp_scene_exposed) {
         c[0] = cp_scene_lut[c[0]];
         c[1] = cp_scene_lut[c[1]];
@@ -8628,15 +8732,6 @@ static void cp_opd_job(void)
     }
 }
 
-/* The RAW sample the sensor delivers at (x, y). */
-static unsigned cp_scene_raw(unsigned x, unsigned y)
-{
-    uint8_t c[3];
-
-    cp_scene_rgb(x, y, c);
-    return a6700_sensor_raw(c[(y & 1) + (x & 1)], (y & 1) + (x & 1));
-}
-
 /*
  * The still frame samples the same scene at w x h sensor positions: the picture scaled, the Bayer phase that of the
  * still position.  [O] RGGB, black 512, white 16383 are what the camera's own raw files declare.
@@ -8664,13 +8759,22 @@ static void cp_scene_isp(unsigned px, unsigned py, unsigned w, unsigned h, uint8
 {
     unsigned x = (unsigned)((uint64_t)(2 * px + 1) * CP_SCENE_W / (2 * w)) & ~1u;
     unsigned y = cp_scene_isp_y(py, h);
-    unsigned v[3] = {
-        cp_scene_raw(x, y), (cp_scene_raw(x + 1, y) + cp_scene_raw(x, y + 1)) / 2, cp_scene_raw(x + 1, y + 1)
-    };
+    uint8_t c[4][3];
 
-    for (unsigned i = 0; i < 3; i++) {
-        rgb[i] = a6700_sensor_level(v[i], i);
+    cp_scene_pat(x, y, c[0]);
+    cp_scene_pat(x + 1, y, c[1]);
+    cp_scene_pat(x, y + 1, c[2]);
+    cp_scene_pat(x + 1, y + 1, c[3]);
+    if (!cp_scene_exposed) {
+        rgb[0] = c[0][0];
+        rgb[1] = (c[1][1] + c[2][1] + 1) / 2;
+        rgb[2] = c[3][2];
+        return;
     }
+    /* the quad's channels, the unit's curve included (cp_scene_expose built it for the picture being written) */
+    rgb[0] = cp_scene_pic[c[0][0]];
+    rgb[1] = (cp_scene_pic[c[1][1]] + cp_scene_pic[c[2][1]] + 1) / 2;
+    rgb[2] = cp_scene_pic[c[3][2]];
 }
 
 /* 8-bit luminance (BT.709 weights [A]) of that point. */
@@ -8777,7 +8881,14 @@ static const char *cp_develop(hwaddr port, hwaddr first, unsigned pw, unsigned p
     if (!curve[4095]) {
         a6700_arw2_curve(curve);
     }
-    a6700_develop_levels(level);
+    cp_gamma_sync(0);       /* the live unit's curve; [U] which unit the still's own chain uses */
+    for (unsigned c = 0; c < 3; c++) {
+        for (unsigned i = 0; i < 1024; i++) {
+            level[c][i] = cp_gamma[0].valid ?
+                          cp_gamma_level(0, MAX((int)(i * 16) - 512, 0) * (double)a6700_wb_gain[c] /
+                                            (15871.0 * 1024)) : a6700_sensor_level(i * 16, c);
+        }
+    }
     line = g_malloc(out.lb);
     for (unsigned y = 0; y < ph; y++) {
         unsigned sy = (20 + (uint64_t)y * CP_DEV_MAIN_H / ph) & ~1u;
