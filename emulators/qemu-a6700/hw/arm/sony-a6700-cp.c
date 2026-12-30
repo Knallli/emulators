@@ -8625,13 +8625,6 @@ static void cp_scene_expose(unsigned still_v, hwaddr dgain)
     unit = dgain == CP_DGAIN_MOVIE;
     curve = cp_gamma_sync(unit);
     if (!cp_scene_exposed || f != cp_scene_f || curve || unit != cp_scene_pic_unit) {
-        static unsigned logged;
-
-        if (logged++ < 3000) {      /* integration run only, not for main */
-            fprintf(stderr, "a6700-scene: %" PRId64 " %s dgain@%08x svr=%u shr=%u cg=%u code=%u g=%.3f f=%.4f\n",
-                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), still_v ? "still" : "live", (unsigned)dgain,
-                    r[0x12] | r[0x13] << 8, shr, r[0x2D] & 1, r[0x2E] | (r[0x2F] & 0xF) << 8, g, f);
-        }
         cp_scene_f = f;
         cp_scene_pic_unit = unit;
         for (unsigned v = 0; v < 256; v++) {
@@ -8697,7 +8690,7 @@ static unsigned cp_scene_row(unsigned y)
  * mean, 0x1FFFF at saturation.  [I] the 16-byte colour records at +0x78C are neutral, the other words their
  * mid value 0x2000; [A] A = 14-bit sum of the zone's mean over 64 pixels.
  *
- * The same job's EC result block (bvkey): [O] the CP reads eight area sums at +0x10 of a 0x7C byte block that lies at a fixed
+ * The same job's EC result block (E6700074): [O] the CP reads eight area sums at +0x10 of a 0x7C byte block that lies at a fixed
  * offset from the output area named by 0xF35917DC (the CP's own list of result addresses holds base + 0x4F28 as entry 11
  * in every run and in the real camera's RAM dump) and turns each into an area level = gain x sum / (pixels / 4), the
  * pixels from the area's rectangle (x1, y1, x2, y2 on the detection plane, 8 bytes per area) and the gain byte at
@@ -8707,6 +8700,8 @@ static unsigned cp_scene_row(unsigned y)
  * the real camera's RAM dump.  [I] the unit takes them from there.  [A] the level scale is the zone's B, the detection
  * plane is the scene / 6 (the rectangles end at 337 x 229 of 2072 x 1382).  [U] where the gain byte reaches the unit:
  * it is still read from the CP's own variable.
+ * (Static: IDT createParam copies it from its input parameters, byte +0x9D, into its job record (0x2F3226); no
+ * write of it towards the unit was found there.  Whether the unit's sums depend on it is open.)
  * CP_OPD_GAIN is a stand-in that holds for firmware v2.00 only (a fixed CP RAM address); 0 there means no result.
  */
 #define CP_OPD_EC_BLOCK     0x4F28      /* from the output area base */
