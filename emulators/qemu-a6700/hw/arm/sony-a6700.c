@@ -4104,9 +4104,10 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
  * 0x2A + 3 * unit for channel 0.  [A] its pending bit 0, and that the run bit drops.
  * The program is recognised by its image name and done at high level; so far only
  * SA_FILL_0x01 (the VGA picture's black fill in front of a playback resize).  An unknown
- * program stays running: the firmware's watchdog reports it.  Its parameter block [I]:
- * +0 destination, +4 pitch and +0x10/+0x14 width/height in 16-bit pixels, +0x1C the
- * pattern of a pixel pair.
+ * program stays running: the firmware's watchdog reports it.  Its parameter block [O av-cam
+ * 0x11ad814, CP twin 0x6a80f0]: +0 image address >> 2 (a 34-bit bus address), +4 pitch, +8 / +0xC
+ * x / y offset, +0x10 / +0x14 width / height, all in 16-bit pixels [I], +0x18 = 1 for 10 bit
+ * (not modelled: the job stays unknown [U]), +0x1C the pattern of a pixel pair.
  */
 #define A6700_APSABIN_DRAM      0x400000000ULL    /* 32-bit bus addresses of AP DRAM */
 #define A6700_APSABIN_MAX_DIM   8192
@@ -4118,7 +4119,8 @@ static uint64_t a6700_apsabin_job(A6700Sabin *s)
     uint64_t prog = ((uint64_t)s->r[0x60 / 4] << 32 | s->r[0x30 / 4]);
     uint64_t par = (uint64_t)s->r[0x110 / 4] << 2;
     uint8_t hdr[0x20], p[0x20], line[A6700_APSABIN_MAX_DIM * 2];
-    uint32_t dst, pitch, width, height;
+    uint64_t dst;
+    uint32_t pitch, width, height, x0, y0;
 
     if (prog < 0x100 || prog > UINT32_MAX || par > UINT32_MAX ||
         address_space_read(&address_space_memory, A6700_APSABIN_DRAM + prog - 0x100,
@@ -4128,12 +4130,15 @@ static uint64_t a6700_apsabin_job(A6700Sabin *s)
                            MEMTXATTRS_UNSPECIFIED, p, sizeof(p)) != MEMTX_OK) {
         return 0;
     }
-    dst = ldl_le_p(p);
+    dst = (uint64_t)ldl_le_p(p) << 2;
     pitch = ldl_le_p(p + 4);
+    x0 = ldl_le_p(p + 8);
+    y0 = ldl_le_p(p + 0xC);
     width = ldl_le_p(p + 0x10);
     height = ldl_le_p(p + 0x14);
-    if (!width || width > pitch || pitch > A6700_APSABIN_MAX_DIM ||
-        !height || height > A6700_APSABIN_MAX_DIM || (width & 1)) {
+    if (ldl_le_p(p + 0x18) || !width || x0 > pitch || width > pitch - x0 ||
+        pitch > A6700_APSABIN_MAX_DIM || !height || height > A6700_APSABIN_MAX_DIM ||
+        y0 > A6700_APSABIN_MAX_DIM || (width & 1)) {
         return 0;
     }
     for (uint32_t x = 0; x < width * 2; x += 4) {
@@ -4141,7 +4146,7 @@ static uint64_t a6700_apsabin_job(A6700Sabin *s)
     }
     for (uint32_t y = 0; y < height; y++) {
         if (address_space_write(&address_space_memory,
-                                A6700_APSABIN_DRAM + dst + (uint64_t)y * pitch * 2,
+                                A6700_APSABIN_DRAM + dst + ((uint64_t)(y0 + y) * pitch + x0) * 2,
                                 MEMTXATTRS_UNSPECIFIED, line, width * 2) != MEMTX_OK) {
             return 0;
         }
