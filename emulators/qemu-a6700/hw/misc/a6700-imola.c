@@ -375,12 +375,6 @@ static DeviceState *imola_link;     /* the SPI0 device that carries the memory l
 static ImolaHevcRec imola_rec[IMOLA_CHANNELS];
 
 /*
- * One sample per 32x32 block of the input picture at addr.  [O] The start's baseband block gives the size (words +0xc,
- * +0x10) and the bytes of a line (+0x24: 4800 for 3840), the picture's EncParam block its address (+0).  [A] The layout
- * is the one of the CP's movie plane in this model (cp_rc_link10: 4 pixels in 5 bytes, a byte = 4 bit Y over 4 bit
- * Cb / Cr, full-range BT.709).  A buffer nobody has written (all sampled bytes 0) is no picture: grey.
- */
-/*
  * The pictures the AP's commands name hold nothing in this model: the CP writes its recording pictures into its
  * own DRAM and no engine moves them.  [O] The ring the commands name is the CP's ring of port +0x380 plus this
  * constant; [I] so both are one buffer seen from two sides, the CP's probably a window onto the AP's DRAM over
@@ -400,15 +394,15 @@ static bool imola_cp_line(uint32_t addr, uint32_t line_off, uint8_t *line, uint3
             return false;
         }
     }
-    static bool told;
-    if (!told) {
-        told = true;
-        info_report("a6700-imola: picture %#x is loaded from the CP's side, first line %s", addr,
-                    buffer_is_zero(line, n) ? "empty" : "drawn");
-    }
     return true;
 }
 
+/*
+ * One sample per 32x32 block of the input picture at addr.  [O] The start's baseband block gives the size (words +0xc,
+ * +0x10) and the bytes of a line (+0x24: 4800 for 3840), the picture's EncParam block its address (+0).  [A] The layout
+ * is the one of the CP's movie plane in this model (cp_rc_link10: 4 pixels in 5 bytes, a byte = 4 bit Y over 4 bit
+ * Cb / Cr, full-range BT.709).  A buffer nobody has written (all sampled bytes 0) is no picture: grey.
+ */
 static void imola_hevc_source(const ImolaCh *c, uint32_t addr)
 {
     unsigned bw = (c->hevc.width + 31) / 32, bh = (c->hevc.height + 31) / 32, shift = c->hevc.depth - 8;
