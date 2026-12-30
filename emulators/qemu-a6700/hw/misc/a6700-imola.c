@@ -44,6 +44,7 @@
 #include "hw/irq.h"
 #include "a6700-imola.h"
 #include "a6700-imola-avc.h"
+#include "a6700-imola-hevc.h"
 #include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 
 #define IMOLA_CHANNELS   8
@@ -74,6 +75,7 @@
 #define IMOLA_MSG_BSO_DONE   2
 #define IMOLA_MSG_STOP_DONE  3
 #define IMOLA_CODEC_AVC  1             /* [O] the codec parameter block layout the logger picks (121e788) */
+#define IMOLA_CODEC_HEVC 2             /* [O] likewise; the layout of the HEVC block is in sw/recording.md 2.1 */
 #define IMOLA_START_NS   (1 * SCALE_MS)    /* [A] start done after the command */
 #define IMOLA_PIC_NS     (2 * SCALE_MS)    /* [A] picture done after the command */
 #define IMOLA_NAL_INFO   0x4c          /* [O] size of the nal_info block (1223590) */
@@ -91,7 +93,10 @@ typedef struct {
     uint32_t es_base, es_size;          /* the ES buffer: core view of the address, size */
     bool started;
     uint8_t seq;
+    uint8_t stream;                     /* the codec of the running sequence */
     ImolaAvc avc;
+    ImolaHevc hevc;
+    uint32_t pts_step;                  /* 90 kHz ticks per picture */
     uint32_t period;                    /* an IDR every this many pictures, 0 = the first only [A] */
     uint64_t pts0;
     uint32_t es_wp, pic, since_idr, idr_count;
@@ -267,6 +272,8 @@ static uint32_t imola_enc_start(A6700Imola *s, int mbox, const uint8_t *cmd)
     uint8_t bb[0x30], cp[0x60];
     ImolaCh *c;
     ImolaAvc *a;
+    uint32_t width, height, nuit, tick;
+    bool valid;
 
     if (!imola_ch_open(s, id) || !imola_ram_ok(bba, sizeof(bb)) || !imola_ram_ok(cpa, sizeof(cp))) {
         qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: start: channel %u or its parameter blocks are not usable\n", id);
@@ -275,32 +282,67 @@ static uint32_t imola_enc_start(A6700Imola *s, int mbox, const uint8_t *cmd)
     c = &s->ch[id];
     address_space_read(&address_space_memory, IMOLA_DRAM + bba, MEMTXATTRS_UNSPECIFIED, bb, sizeof(bb));
     address_space_read(&address_space_memory, IMOLA_DRAM + cpa, MEMTXATTRS_UNSPECIFIED, cp, sizeof(cp));
-    if (cp[0] != IMOLA_CODEC_AVC) {
-        qemu_log_mask(LOG_UNIMP, "a6700-imola: start: codec %u has no stream writer (only AVC), no pictures\n", cp[0]);
+    if (cp[0] != IMOLA_CODEC_AVC && cp[0] != IMOLA_CODEC_HEVC) {
+        qemu_log_mask(LOG_UNIMP, "a6700-imola: start: codec %u has no stream writer (only AVC and HEVC), no pictures\n",
+                      cp[0]);
         return IMOLA_REPLY_ERR;
     }
-    a = &c->avc;
-    a->width = ldl_le_p(bb + 0xc);
-    a->height = ldl_le_p(bb + 0x10);
-    if (!a->width || !a->height) {
-        a->width = c->hsize;            /* [A] the channel's size when the baseband gives none */
-        a->height = c->vsize;
+    c->stream = cp[0];
+    width = ldl_le_p(bb + 0xc);
+    height = ldl_le_p(bb + 0x10);
+    if (!width || !height) {
+        width = c->hsize;               /* [A] the channel's size when the baseband gives none */
+        height = c->vsize;
     }
-    /* [A] profile_idc and level_idc as they are; a value no decoder knows becomes High 5.1 */
-    a->profile = cp[0x23];
-    a->level = cp[0x24];
-    if (!(a->profile == 66 || a->profile == 77 || a->profile == 88 || a->profile >= 100) || a->level < 10) {
-        a->profile = 100;
-        a->level = 51;
+    if (c->stream == IMOLA_CODEC_AVC) {
+        a = &c->avc;
+        a->width = width;
+        a->height = height;
+        /* [A] profile_idc and level_idc as they are; a value no decoder knows becomes High 5.1 */
+        a->profile = cp[0x23];
+        a->level = cp[0x24];
+        if (!(a->profile == 66 || a->profile == 77 || a->profile == 88 || a->profile >= 100) || a->level < 10) {
+            a->profile = 100;
+            a->level = 51;
+        }
+        a->nuit = lduw_le_p(cp + 0x42);
+        a->timescale = ldl_le_p(cp + 0x44);
+        valid = imola_avc_valid(a);
+        nuit = a->nuit;
+        tick = a->timescale;
+        c->pts_step = valid ? (uint64_t)180000 * nuit / tick : 0;   /* [A] the AVC tick is half a picture */
+    } else {
+        /* [A] the HEVC block (sw/recording.md 2.1): chroma_format_idc and 0 / 1 = 8 / 10 bit, profile and level idc as
+         * the standard has them (level 30 * L); a profile that does not fit the format is replaced by the format's */
+        ImolaHevc *h = &c->hevc;
+
+        h->width = width;
+        h->height = height;
+        h->profile = cp[0x1f];
+        h->level = cp[0x20];
+        h->tier = cp[0x21];
+        h->chroma = cp[0x22];
+        h->depth = cp[0x23] == 0 ? 8 : cp[0x23] == 1 ? 10 : 0;
+        h->nuit = lduw_le_p(cp + 0x3e);
+        h->timescale = ldl_le_p(cp + 0x40);
+        valid = imola_hevc_valid(h);
+        if (valid) {
+            imola_hevc_fix_profile(h);
+        }
+        nuit = h->nuit;
+        tick = h->timescale;
+        c->pts_step = valid ? (uint64_t)90000 * nuit / tick : 0;     /* [A] the HEVC tick is one picture */
     }
-    a->nuit = lduw_le_p(cp + 0x42);
-    a->timescale = ldl_le_p(cp + 0x44);
-    if (!imola_avc_valid(a)) {
-        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: start: %ux%u, tick %u/%u is not a stream the writer can code\n",
-                      a->width, a->height, a->nuit, a->timescale);
+    if (!valid) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: start: %ux%u, tick %u/%u (codec %u, block %02x %02x %02x %02x) is not a stream the writer can code\n",
+                      width, height, nuit, tick, c->stream, cp[0x1f], cp[0x20], cp[0x22], cp[0x23]);
         return IMOLA_REPLY_ERR;
     }
-    c->period = lduw_le_p(cp + 0x1e) ? lduw_le_p(cp + 0x1e) : lduw_le_p(cp + 0x1c);   /* Nd, else N [A] */
+    if (c->stream == IMOLA_CODEC_AVC) {
+        c->period = lduw_le_p(cp + 0x1e) ? lduw_le_p(cp + 0x1e) : lduw_le_p(cp + 0x1c);   /* Nd, else N [A] */
+    } else {
+        c->period = lduw_le_p(cp + 0x1c) ? lduw_le_p(cp + 0x1c) : lduw_le_p(cp + 0x1a);
+    }
     c->pts0 = ((uint64_t)(uint32_t)ldl_le_p(cp + 4) << 32 | (uint32_t)ldl_le_p(cp + 8)) ?: 90000;
     c->es_wp = c->pic = c->since_idr = c->idr_count = 0;
     c->started = true;
@@ -321,7 +363,7 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
     size_t slice_cap, head = 0, slice = 0, a_head, a_slice;
     uint32_t wp;
     uint64_t pts;
-    bool idr;
+    bool idr, hevc;
 
     if (!imola_ch_open(s, id) || !c->started || (uint64_t)c->es_base + c->es_size > 0x100000000ULL ||
         !imola_ram_ok(nal_info, IMOLA_NAL_INFO) ||
@@ -330,12 +372,20 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
         return IMOLA_REPLY_ERR;
     }
     idr = !c->pic || (c->period && c->since_idr + 1 >= c->period);
-    slice_cap = imola_avc_slice_max(&c->avc);
-    au = g_malloc(IMOLA_AVC_HEADERS_MAX + slice_cap);
-    if (idr) {
-        head = imola_avc_headers(&c->avc, au, IMOLA_AVC_HEADERS_MAX);
+    hevc = c->stream == IMOLA_CODEC_HEVC;
+    slice_cap = hevc ? imola_hevc_slice_max(&c->hevc) : imola_avc_slice_max(&c->avc);
+    au = g_malloc(IMOLA_HEVC_HEADERS_MAX + slice_cap);
+    if (hevc) {
+        if (idr) {
+            head = imola_hevc_headers(&c->hevc, au, IMOLA_HEVC_HEADERS_MAX);
+        }
+        slice = imola_hevc_slice(&c->hevc, idr, idr ? 0 : c->since_idr + 1, au + head, slice_cap);
+    } else {
+        if (idr) {
+            head = imola_avc_headers(&c->avc, au, IMOLA_AVC_HEADERS_MAX);
+        }
+        slice = imola_avc_slice(&c->avc, idr, c->idr_count, idr ? 0 : c->since_idr + 1, au + head, slice_cap);
     }
-    slice = imola_avc_slice(&c->avc, idr, c->idr_count, idr ? 0 : c->since_idr + 1, au + head, slice_cap);
     a_head = (head + 63) & ~(size_t)63;
     a_slice = (slice + 63) & ~(size_t)63;
     wp = c->es_wp;
@@ -368,7 +418,7 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
     }
 
     /* [I] the record is the 6400's access unit record moved by 0x10 (2.3 of sw/recording.md): PTS, DTS, ids, flags */
-    pts = c->pts0 + (uint64_t)c->pic * 180000 * c->avc.nuit / c->avc.timescale;
+    pts = c->pts0 + (uint64_t)c->pic * c->pts_step;
     stl_le_p(info + 0, head ? wp : 0);
     stl_le_p(info + 4, head);
     stl_le_p(info + 8, wp + a_head);
@@ -378,6 +428,7 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
     stl_le_p(info + 0x20, pts >> 32);   /* no B pictures: DTS = PTS [A] */
     stl_le_p(info + 0x24, pts);
     info[0x39] = info[0x3d] = idr;      /* SPS / PPS id 0, one each with an IDR */
+    info[0x35] = hevc && idr;           /* [I] the third id / count pair (0x34): the VPS of HEVC; no AVC unit has one */
     stw_le_p(info + 0x40, (idr ? (c->pic ? 1 : 3) : ((2 << 3) | 4)) | (stop ? 0x40 : 0));
     address_space_write(&address_space_memory, IMOLA_DRAM + nal_info, MEMTXATTRS_UNSPECIFIED, info, sizeof(info));
     if (nal_btm) {

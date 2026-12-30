@@ -82,16 +82,23 @@ static inline void imola_bw_trailing(ImolaBw *w)
     }
 }
 
-/* The NAL (length, header byte, payload with emulation prevention) at dst + pos; the new end, or 0 if it does not fit. */
-static inline size_t imola_avc_nal(uint8_t *dst, size_t cap, size_t pos, uint8_t hdr, const uint8_t *rbsp, size_t n)
+/*
+ * The NAL (length, header of hlen bytes (1 AVC, 2 HEVC), payload with emulation prevention) at dst + pos; the new end,
+ * or 0 if it does not fit.  Shared with the HEVC writer (a6700-imola-hevc.h).
+ */
+static inline size_t imola_nal(uint8_t *dst, size_t cap, size_t pos, uint16_t hdr, unsigned hlen,
+                               const uint8_t *rbsp, size_t n)
 {
     size_t start = pos + 4, p = start;
     unsigned zeros = 0;
 
-    if (start + 1 > cap) {
+    if (start + hlen > cap) {
         return 0;
     }
-    dst[p++] = hdr;
+    if (hlen == 2) {
+        dst[p++] = hdr >> 8;
+    }
+    dst[p++] = (uint8_t)hdr;
     for (size_t i = 0; i < n; i++) {
         if (zeros == 2 && rbsp[i] <= 3) {
             if (p >= cap) {
@@ -112,6 +119,11 @@ static inline size_t imola_avc_nal(uint8_t *dst, size_t cap, size_t pos, uint8_t
     dst[pos + 2] = (uint8_t)(p >> 8);
     dst[pos + 3] = (uint8_t)p;
     return start + p;
+}
+
+static inline size_t imola_avc_nal(uint8_t *dst, size_t cap, size_t pos, uint8_t hdr, const uint8_t *rbsp, size_t n)
+{
+    return imola_nal(dst, cap, pos, hdr, 1, rbsp, n);
 }
 
 static inline unsigned imola_avc_mbs_w(const ImolaAvc *a)

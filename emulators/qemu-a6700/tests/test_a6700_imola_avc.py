@@ -1,4 +1,4 @@
-"""Focused test of the H.264 writer `a6700-imola-avc.h` of the ILCE-6700 encoder model, no QEMU.
+"""Focused test of the H.264 and H.265 writers `a6700-imola-avc.h` / `a6700-imola-hevc.h` of the ILCE-6700 encoder model, no QEMU.
 
 The C header is compiled with the host C compiler and writes SPS, PPS, one IDR and three P pictures.  With ffmpeg on
 the host the stream must decode to four frames without a message; without it the NAL structure and the SPS are
@@ -70,6 +70,30 @@ class Bits:
         return (1 << z) - 1 + (self.u(z) if z else 0)
 
 
+HEVC_HARNESS = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "a6700-imola-hevc.h"
+int main(int argc, char **argv)
+{
+    ImolaHevc h = { atoi(argv[1]), atoi(argv[2]), 1001, 60000, 4, 153, 0, atoi(argv[3]), atoi(argv[4]) };
+    size_t cap = IMOLA_HEVC_HEADERS_MAX + imola_hevc_slice_max(&h), n;
+    uint8_t *buf = malloc(cap);
+
+    if (!imola_hevc_valid(&h)) {
+        return 1;
+    }
+    n = imola_hevc_headers(&h, buf, cap);
+    fwrite(buf, 1, n, stdout);
+    n = imola_hevc_slice(&h, true, 0, buf, cap);
+    fwrite(buf, 1, n, stdout);
+    n = imola_hevc_slice(&h, false, 1, buf, cap);
+    fwrite(buf, 1, n, stdout);
+    return 0;
+}
+"""
+
+
 class ImolaAvcTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
     def test_stream_is_valid(self):
@@ -100,6 +124,20 @@ class ImolaAvcTest(unittest.TestCase):
                 # one byte per macroblock in the IDR slice, one skip run in a P slice
                 self.assertTrue(mbw * mbh <= len(units[2]) <= mbw * mbh + 16)
                 self.assertLess(len(units[3]), 16)
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_hevc_stream_structure(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "h.c").write_text(HEVC_HARNESS)
+            subprocess.run(["cc", "-O2", "-I", str(HEADER_DIR), "-o", str(d / "h"), str(d / "h.c")], check=True)
+            for args in ((3840, 2160, 2, 10), (1920, 1080, 1, 8)):
+                data = subprocess.run([str(d / "h")] + [str(a) for a in args], check=True, capture_output=True).stdout
+                units = nals(data)
+                # VPS, SPS, PPS, IDR_N_LP, TRAIL_R (type = bits 1..6 of byte 0, layer 0, temporal id 0)
+                self.assertEqual([u[:2] for u in units], [b"\x40\x01", b"\x42\x01", b"\x44\x01", b"\x28\x01", b"\x02\x01"])
+                self.assertLess(len(units[3]), 1000)
+                self.assertLess(len(units[4]), 100)
 
 
 if __name__ == "__main__":
