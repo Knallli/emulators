@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Wed, 30 Dec 2026 00:00:00 +0000
+Subject: [PATCH] a6700: one host write per DMA pass, socket buffers of 1 MiB, the write-protect map keeps its address
+
+---
+ chardev/char-socket.c | 10 ++++++++++
+ hw/sd/sd.c            | 53 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ hw/sd/sdhci.c         |  6 ++++++
+ include/hw/sd/sd.h    |  4 ++++
+ 4 files changed, 70 insertions(+), 3 deletions(-)
+
+diff --git a/chardev/char-socket.c b/chardev/char-socket.c
+index 81bac42a1..a44f06ffd 100644
+--- a/chardev/char-socket.c
++++ b/chardev/char-socket.c
+@@ -900,6 +900,16 @@ static int tcp_chr_new_client(Chardev *chr, QIOChannelSocket *sioc)
+         return -1;
+     }
+ 
++#ifdef CONFIG_DARWIN
++    if (sioc->localAddr.ss_family == AF_UNIX) {
++        /* a6700: 8 KiB by default; a full one makes the writer, a vCPU thread, sleep 100 us at a time */
++        int size = 1 << 20;
++
++        setsockopt(sioc->fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
++        setsockopt(sioc->fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
++    }
++#endif
++
+     s->ioc = QIO_CHANNEL(sioc);
+     object_ref(OBJECT(sioc));
+     s->sioc = sioc;
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index c565cd500..fc641b530 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -1023,10 +1023,15 @@ static void sd_reset(DeviceState *dev)
+     sd_set_cardstatus(sd);
+     sd_set_sdstatus(sd);
+ 
+-    g_free(sd->wp_group_bmap);
+     sd->wp_switch = sd->blk ? !blk_is_writable(sd->blk) : false;
+-    sd->wp_group_bits = sect;
+-    sd->wp_group_bmap = bitmap_new(sd->wp_group_bits);
++    if (sd->wp_group_bmap && sd->wp_group_bits == sect) {
++        /* a6700: the same memory at every reset of the card: the boot checkpoint refuses a pointer that changed */
++        bitmap_zero(sd->wp_group_bmap, sd->wp_group_bits);
++    } else {
++        g_free(sd->wp_group_bmap);
++        sd->wp_group_bits = sect;
++        sd->wp_group_bmap = bitmap_new(sd->wp_group_bits);
++    }
+     memset(sd->function_group, 0, sizeof(sd->function_group));
+     sd->erase_start = INVALID_ADDRESS;
+     sd->erase_end = INVALID_ADDRESS;
+@@ -1220,6 +1225,36 @@ static struct {
+     uint8_t data[A6700_SD_AHEAD];
+ } a6700_sd_ahead;
+ 
++/* a6700: the blocks of one DMA pass (sd_write_batch_begin()), written in one go; empty outside of a pass. */
++static struct {
++    BlockBackend *blk;
++    uint64_t start;
++    uint32_t len;
++    bool open;
++    uint8_t data[256 * KiB];
++} a6700_sd_behind;
++
++static void a6700_sd_write_out(void)
++{
++    if (a6700_sd_behind.len &&
++        blk_pwrite(a6700_sd_behind.blk, a6700_sd_behind.start, a6700_sd_behind.len, a6700_sd_behind.data, 0) < 0) {
++        fprintf(stderr, "sd_blk_write: write error on host side\n");
++    }
++    a6700_sd_behind.len = 0;
++}
++
++void sd_write_batch_begin(void)
++{
++    a6700_sd_behind.open = true;
++}
++
++void sd_write_batch_end(void)
++{
++    a6700_sd_write_out();
++    a6700_sd_behind.open = false;
++    a6700_sd_behind.blk = NULL;
++}
++
+ static int a6700_sd_pread(BlockBackend *blk, uint64_t addr, uint32_t len, void *buf)
+ {
+     uint64_t start = QEMU_ALIGN_DOWN(addr, A6700_SD_AHEAD);
+@@ -1227,6 +1262,7 @@ static int a6700_sd_pread(BlockBackend *blk, uint64_t addr, uint32_t len, void *
+ 
+     if (a6700_sd_ahead.blk != blk || addr < a6700_sd_ahead.start ||
+         addr + len > a6700_sd_ahead.start + a6700_sd_ahead.len) {
++        a6700_sd_write_out();
+         size = blk_getlength(blk);
+         a6700_sd_ahead.blk = NULL;
+         if (size < 0 || addr + len > size || addr + len > start + A6700_SD_AHEAD ||
+@@ -1255,6 +1291,17 @@ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+     trace_sdcard_write_block(addr, len);
+     addr += sd_part_offset(sd);
+     a6700_sd_ahead.blk = NULL;
++    if (sd->blk && a6700_sd_behind.open && len <= sizeof(a6700_sd_behind.data)) {
++        if (a6700_sd_behind.blk != sd->blk || addr != a6700_sd_behind.start + a6700_sd_behind.len ||
++            a6700_sd_behind.len + len > sizeof(a6700_sd_behind.data)) {
++            a6700_sd_write_out();
++            a6700_sd_behind.blk = sd->blk;
++            a6700_sd_behind.start = addr;
++        }
++        memcpy(a6700_sd_behind.data + a6700_sd_behind.len, sd->data, len);
++        a6700_sd_behind.len += len;
++        return;
++    }
+     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_write: write error on host side\n");
+     }
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index 628348fe3..3e43358ae 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -1121,7 +1121,9 @@ static void sdhci_data_transfer(void *opaque)
+                 break;
+             }
+ 
++            sd_write_batch_begin();
+             sdhci_do_adma(s);
++            sd_write_batch_end();
+             break;
+         case SDHC_CTRL_ADMA2_32:
+             if (!(s->capareg & R_SDHC_CAPAB_ADMA2_MASK)) {
+@@ -1129,7 +1131,9 @@ static void sdhci_data_transfer(void *opaque)
+                 break;
+             }
+ 
++            sd_write_batch_begin();
+             sdhci_do_adma(s);
++            sd_write_batch_end();
+             break;
+         case SDHC_CTRL_ADMA2_64:
+             if (!(s->capareg & R_SDHC_CAPAB_ADMA2_MASK) ||
+@@ -1138,7 +1142,9 @@ static void sdhci_data_transfer(void *opaque)
+                 break;
+             }
+ 
++            sd_write_batch_begin();
+             sdhci_do_adma(s);
++            sd_write_batch_end();
+             break;
+         default:
+             trace_sdhci_error("Unsupported DMA type");
+diff --git a/include/hw/sd/sd.h b/include/hw/sd/sd.h
+index 2162fb584..5cab6a68c 100644
+--- a/include/hw/sd/sd.h
++++ b/include/hw/sd/sd.h
+@@ -235,4 +235,8 @@ void sdbus_reparent_card(SDBus *from, SDBus *to);
+ void sdbus_set_inserted(SDBus *sd, bool inserted);
+ void sdbus_set_readonly(SDBus *sd, bool inserted);
+ 
++/* a6700: between begin and end (one pass of the host's DMA engine) the blocks written in a row are one host write */
++void sd_write_batch_begin(void);
++void sd_write_batch_end(void);
++
+ #endif /* HW_SD_H */
