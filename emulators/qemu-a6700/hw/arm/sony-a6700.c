@@ -4315,14 +4315,12 @@ static void a6700_apaudio_encode(A6700ApAudio *a)
         address_space_read(&address_space_memory, A6700_APSABIN_DRAM + a->rp, MEMTXATTRS_UNSPECIFIED, au, first);
         address_space_read(&address_space_memory, A6700_APSABIN_DRAM + a->pcm, MEMTXATTRS_UNSPECIFIED,
                            au + first, a->au_bytes - first);
-        if (a->type == 6) {
-            for (uint32_t k = 0; k + a->sbytes <= a->au_bytes; k += a->sbytes) {
-                for (uint32_t m = 0; m < a->sbytes / 2; m++) {
-                    uint8_t t = au[k + m];
+        if (a->type == 6 && a->sbytes == 2) {
+            for (uint32_t k = 0; k + 2 <= a->au_bytes; k += 2) {
+                uint8_t t = au[k];
 
-                    au[k + m] = au[k + a->sbytes - 1 - m];
-                    au[k + a->sbytes - 1 - m] = t;
-                }
+                au[k] = au[k + 1];
+                au[k + 1] = t;
             }
         }
         a->rp += a->au_bytes;
