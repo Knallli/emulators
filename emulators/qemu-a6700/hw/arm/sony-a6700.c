@@ -4123,6 +4123,256 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
 #define A6700_APSABIN_MAX_DIM   8192
 #define A6700_APSABIN_BYTES_PER_US 1000           /* [A] the time a job takes */
 
+/*
+ * The AP's sound encoder program PR_LPCME (SA AUD DRV, W/lpcm.md).  The microcode is not executed: the
+ * unit's doorbell (+0x0C, written by the command server for every driver tick [O]) runs the program's
+ * mailbox at command level.  [O] The parameter block ("shm", bus byte address in +0x110) holds the host
+ * pointers at +0x00, the DSP pointers at +0x20, the command mailbox at +0x100 (valid, count, commands)
+ * and ten result slots of 0x20 bytes at +0x200.  The program takes PCM from its ring up to the host's write
+ * pointer and writes whole access units to the ES ring with one 0x20-byte entry each to the AAUG ring.
+ * [A] one access unit = one video frame of audio (the host's own table), the ES is the PCM re-ordered to
+ * big endian for the MP4 types and copied for the others; the AAUG entry flags are 0.
+ */
+#define A6700_APAUDIO_RES   10
+typedef struct A6700ApAudio {
+    bool on, started;
+    uint32_t shm, pcm, pcm_size, es, es_size, aug, aug_size;
+    uint32_t rp, wp_es, wp_aug;     /* DSP pointers (bus addresses) */
+    uint32_t au_bytes, frame, au_samples, type;
+    uint64_t sample;
+    uint32_t slot, nres, res[A6700_APAUDIO_RES];
+} A6700ApAudio;
+
+static const VMStateDescription vmstate_a6700_apaudio = {
+    .name = "a6700-apaudio",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(on, A6700ApAudio),
+        VMSTATE_BOOL(started, A6700ApAudio),
+        VMSTATE_UINT32(shm, A6700ApAudio),
+        VMSTATE_UINT32(pcm, A6700ApAudio),
+        VMSTATE_UINT32(pcm_size, A6700ApAudio),
+        VMSTATE_UINT32(es, A6700ApAudio),
+        VMSTATE_UINT32(es_size, A6700ApAudio),
+        VMSTATE_UINT32(aug, A6700ApAudio),
+        VMSTATE_UINT32(aug_size, A6700ApAudio),
+        VMSTATE_UINT32(rp, A6700ApAudio),
+        VMSTATE_UINT32(wp_es, A6700ApAudio),
+        VMSTATE_UINT32(wp_aug, A6700ApAudio),
+        VMSTATE_UINT32(au_bytes, A6700ApAudio),
+        VMSTATE_UINT32(frame, A6700ApAudio),
+        VMSTATE_UINT32(au_samples, A6700ApAudio),
+        VMSTATE_UINT32(type, A6700ApAudio),
+        VMSTATE_UINT64(sample, A6700ApAudio),
+        VMSTATE_UINT32(slot, A6700ApAudio),
+        VMSTATE_UINT32(nres, A6700ApAudio),
+        VMSTATE_UINT32_ARRAY(res, A6700ApAudio, A6700_APAUDIO_RES),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool a6700_apaudio_needed(void *opaque)
+{
+    A6700Sabin *s = opaque;
+
+    return s->job && ((A6700ApAudio *)s->job)->on;
+}
+
+static uint32_t a6700_apaudio_ld(A6700ApAudio *a, uint32_t off)
+{
+    uint8_t b[4] = { 0 };
+
+    address_space_read(&address_space_memory, A6700_APSABIN_DRAM + a->shm + off,
+                       MEMTXATTRS_UNSPECIFIED, b, 4);
+    return ldl_le_p(b);
+}
+
+static void a6700_apaudio_st(A6700ApAudio *a, uint32_t off, uint32_t v)
+{
+    uint8_t b[4];
+
+    stl_le_p(b, v);
+    address_space_write(&address_space_memory, A6700_APSABIN_DRAM + a->shm + off,
+                        MEMTXATTRS_UNSPECIFIED, b, 4);
+}
+
+static void a6700_apaudio_post(A6700ApAudio *a, uint32_t id)
+{
+    if (a->nres < A6700_APAUDIO_RES) {
+        a->res[a->nres++] = id;
+    }
+}
+
+/* Moves the results into free slots; the host clears word 0 when it has read a slot. */
+static void a6700_apaudio_results(A6700ApAudio *a)
+{
+    unsigned n = 0;
+
+    while (n < a->nres) {
+        uint32_t off = 0x200 + 0x20 * a->slot;
+
+        if (a6700_apaudio_ld(a, off) == 1) {
+            break;
+        }
+        a6700_apaudio_st(a, off + 8, a->res[n]);
+        a6700_apaudio_st(a, off + 0x14, 0);
+        a6700_apaudio_st(a, off, 1);
+        a->slot = (a->slot + 1) % A6700_APAUDIO_RES;
+        n++;
+    }
+    memmove(a->res, a->res + n, (a->nres - n) * sizeof(a->res[0]));
+    a->nres -= n;
+}
+
+static void a6700_apaudio_command(A6700ApAudio *a, const uint8_t *c, uint32_t id)
+{
+    switch (id) {
+    case 0x01:
+        a->pcm = ldl_le_p(c + 8);
+        a->pcm_size = ldl_le_p(c + 0xC);
+        a->rp = a->pcm;
+        a6700_apaudio_st(a, 0x20, a->rp);
+        break;
+    case 0x03:
+        a->es = ldl_le_p(c + 8);
+        a->es_size = ldl_le_p(c + 0xC);
+        a->wp_es = a->es;
+        a6700_apaudio_st(a, 0x28, a->wp_es);
+        break;
+    case 0x05:
+        a->aug = ldl_le_p(c + 8);
+        a->aug_size = ldl_le_p(c + 0xC);
+        a->wp_aug = a->aug;
+        a6700_apaudio_st(a, 0x30, a->wp_aug);
+        break;
+    case 0x41: {
+        static const uint32_t chs[] = { 1, 2, 4, 6, 8 };
+        static const uint32_t smp[] = { 2002, 2000, 1920, 1602, 960, 801 };
+        uint32_t ci = ldl_le_p(c + 0x1C), bi = ldl_le_p(c + 0x20);
+        GString *g = g_string_new("");
+
+        a->type = ldl_le_p(c + 0x14);
+        a->rp = ldl_le_p(c + 8);
+        a->sample = ldl_le_p(c + 0xC) | (uint64_t)ldl_le_p(c + 0x10) << 32;
+        a->frame = (ci < 5 ? chs[ci] : 0) * (bi == 0 ? 2 : bi == 2 ? 3 : 0);
+        /* [O host] DSP types 2, 5, 6, 7 (host codec 2..5) take 0x5a0 samples per AU, the others (8..11)
+         * one video frame of audio, [U] where the frame rate index sits in the payload: the first small word. */
+        a->au_samples = 0;
+        if (a->type == 2 || (a->type >= 5 && a->type <= 7)) {
+            a->au_samples = 0x5a0;
+        } else if (a->type >= 8 && a->type <= 11) {
+            for (int i = 0x24; i <= 0x38 && !a->au_samples; i += 4) {
+                uint32_t v = ldl_le_p(c + i);
+
+                a->au_samples = v < ARRAY_SIZE(smp) ? smp[v] : 0;
+            }
+        }
+        for (int i = 8; i < 0x3c; i += 4) {
+            g_string_append_printf(g, " %x", ldl_le_p(c + i));
+        }
+        if (!a->frame) {
+            a->frame = 4;           /* [A] 16 bit stereo, the CP's ring unit */
+        }
+        error_report("a6700-apaudio: START type %u frame %u au_samples %u words:%s", a->type, a->frame,
+                     a->au_samples, g->str);
+        g_string_free(g, true);
+        a->au_bytes = a->au_samples * a->frame;
+        a->started = a->au_bytes && a->pcm_size && a->es_size && a->aug_size;
+        if (!a->started) {
+            error_report("a6700-apaudio: START not usable (type %u)", a->type);
+        }
+        a6700_apaudio_st(a, 0x20, a->rp);
+        break;
+    }
+    case 0x43:
+        a->started = false;
+        break;
+    case 0x07: case 0x23: case 0x35: case 0x38: case 0x45: case 0x46:
+        break;
+    default:
+        error_report("a6700-apaudio: unknown command 0x%x", id);
+        return;
+    }
+    a6700_apaudio_post(a, id + 1);
+}
+
+static void a6700_apaudio_encode(A6700ApAudio *a)
+{
+    uint8_t *au = g_malloc(a->au_bytes), ent[0x20];
+    uint32_t wp = a6700_apaudio_ld(a, 0), n = 0;
+
+    while (a->started && n < 10) {
+        uint32_t avail = wp >= a->rp ? wp - a->rp : wp + a->pcm_size - a->rp;
+        uint32_t es_end = a->es + a->es_size, es_rp = a6700_apaudio_ld(a, 8);
+        uint32_t es_free = (es_rp > a->wp_es ? es_rp - a->wp_es : es_rp + a->es_size - a->wp_es);
+        uint32_t aug_next = a->wp_aug + 0x20 >= a->aug + a->aug_size ? a->aug : a->wp_aug + 0x20;
+        uint32_t first;
+
+        if (avail < a->au_bytes || es_free <= a->au_bytes || aug_next == a6700_apaudio_ld(a, 0x10)) {
+            break;
+        }
+        first = MIN(a->au_bytes, a->pcm + a->pcm_size - a->rp);
+        address_space_read(&address_space_memory, A6700_APSABIN_DRAM + a->rp, MEMTXATTRS_UNSPECIFIED, au, first);
+        address_space_read(&address_space_memory, A6700_APSABIN_DRAM + a->pcm, MEMTXATTRS_UNSPECIFIED,
+                           au + first, a->au_bytes - first);
+        a->rp += a->au_bytes;
+        if (a->rp >= a->pcm + a->pcm_size) {
+            a->rp -= a->pcm_size;
+        }
+        first = MIN(a->au_bytes, es_end - a->wp_es);
+        address_space_write(&address_space_memory, A6700_APSABIN_DRAM + a->wp_es, MEMTXATTRS_UNSPECIFIED, au, first);
+        address_space_write(&address_space_memory, A6700_APSABIN_DRAM + a->es, MEMTXATTRS_UNSPECIFIED,
+                            au + first, a->au_bytes - first);
+        memset(ent, 0, sizeof(ent));
+        stq_le_p(ent + 4, a->sample);
+        stl_le_p(ent + 0x10, a->wp_es);
+        stl_le_p(ent + 0x14, a->au_bytes);
+        address_space_write(&address_space_memory, A6700_APSABIN_DRAM + a->wp_aug, MEMTXATTRS_UNSPECIFIED, ent, 0x20);
+        a->wp_es += a->au_bytes;
+        if (a->wp_es >= es_end) {
+            a->wp_es -= a->es_size;
+        }
+        a->wp_aug = aug_next;
+        a->sample += a->au_samples;
+        n++;
+    }
+    if (n) {
+        a6700_apaudio_st(a, 0x20, a->rp);
+        a6700_apaudio_st(a, 0x28, a->wp_es);
+        a6700_apaudio_st(a, 0x30, a->wp_aug);
+    }
+    g_free(au);
+}
+
+static void a6700_apaudio_bell(A6700Sabin *s, uint32_t value)
+{
+    A6700ApAudio *a = s->job;
+
+    if (!a || !a->on || !(s->r[1] & 1)) {
+        return;
+    }
+    if (a6700_apaudio_ld(a, 0x100) == 1) {
+        uint8_t buf[0xF4];
+        uint32_t n = a6700_apaudio_ld(a, 0x108), off = 0;
+
+        address_space_read(&address_space_memory, A6700_APSABIN_DRAM + a->shm + 0x10C,
+                           MEMTXATTRS_UNSPECIFIED, buf, sizeof(buf));
+        while (n-- && off + 8 <= sizeof(buf)) {
+            uint32_t size = ldl_le_p(buf + off + 4);
+
+            if (size < 8 || off + size > sizeof(buf)) {
+                break;
+            }
+            a6700_apaudio_command(a, buf + off, ldl_le_p(buf + off));
+            off += size;
+        }
+        a6700_apaudio_st(a, 0x100, 0);
+    }
+    a6700_apaudio_encode(a);
+    a6700_apaudio_results(a);
+}
+
 /* Runs the job; returns the number of bytes written, or 0 for a job this model does not know. */
 static uint64_t a6700_apsabin_job(A6700Sabin *s)
 {
@@ -4134,6 +4384,24 @@ static uint64_t a6700_apsabin_job(A6700Sabin *s)
 
     s->done_bits = 1;
     if (!prog && (s->r[0x08 / 4] >> 28) == 0xA) {
+        A6700ApAudio *a = s->job;
+
+        /*
+         * [O] the program images sit in the eSRAM (0xFE......): +0x154 is the address of the program of the
+         * id in the low byte of +0x150 (here the LPCM encoder), +0x158 the one of the second id; the header
+         * (magic, name at +0x14) is 0x100 below the program.
+         */
+        uint32_t v = s->r[0x154 / 4];
+
+        if ((v >> 24) != 0xFE ||
+            address_space_read(&address_space_memory, v - 0x100, MEMTXATTRS_UNSPECIFIED, hdr, sizeof(hdr)) != MEMTX_OK ||
+            ldl_le_p(hdr) != 0x91130AAA || memcmp(hdr + 0x14, "PR_LPCME0x00", 12) != 0) {
+            return 0;
+        }
+        memset(a, 0, sizeof(*a));
+        a->on = true;
+        a->shm = s->r[0x110 / 4];
+        s->stay = true;
         s->done_bits = 0;           /* the enabled bits */
         return 1;
     }
@@ -4186,11 +4454,27 @@ static int64_t a6700_apsabin_run(A6700Sabin *s)
     return -1;
 }
 
+static const VMStateDescription vmstate_a6700_apsabin_audio = {
+    .name = "a6700-apsabin/audio",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = a6700_apaudio_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(stay, A6700Sabin),
+        VMSTATE_STRUCT_POINTER(job, A6700Sabin, vmstate_a6700_apaudio, A6700ApAudio),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_a6700_apsabin = {
     .name = "a6700-apsabin",
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = A6700_SABIN_VMSTATE_FIELDS,
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_a6700_apsabin_audio,
+        NULL
+    },
 };
 
 static void a6700_create_apsabin(MemoryRegion *sysmem, DeviceState *gic)
@@ -4202,6 +4486,8 @@ static void a6700_create_apsabin(MemoryRegion *sysmem, DeviceState *gic)
                                            "a6700-apsabin", &vmstate_a6700_apsabin, 1, a6700_apsabin_run);
 
         u->irq2 = qdev_get_gpio_in(gic, 0x2C - 32 + 3 * i);     /* [I] channel 2 of the three per unit */
+        u->job = g_new0(A6700ApAudio, 1);
+        u->bell = a6700_apaudio_bell;
     }
 }
 

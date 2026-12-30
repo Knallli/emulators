@@ -30,6 +30,9 @@ struct A6700Sabin {
     unsigned refused;
     uint32_t done_bits;             /* pending bits of a finished job; 0: the enabled ones */
     int64_t (*run)(A6700Sabin *s);
+    void (*bell)(A6700Sabin *s, uint32_t value);   /* write to +0x0C, NULL where not used */
+    struct A6700ApAudio *job;                    /* the owner's state of a streaming program */
+    bool stay;                      /* the running job raises its events but keeps the run bit */
 };
 
 static void a6700_sabin_update(A6700Sabin *s)
@@ -50,7 +53,9 @@ static void a6700_sabin_done(void *opaque)
 {
     A6700Sabin *s = opaque;
 
-    s->r[1] &= ~1u;                 /* [A] the run bit drops */
+    if (!s->stay) {
+        s->r[1] &= ~1u;             /* [A] the run bit drops */
+    }
     s->r[0x100 / 4] |= 1;
     s->r[A6700_SABIN_PENDING] |= s->done_bits ? s->done_bits : s->r[A6700_SABIN_ENABLE] & 0xFF;
     if (s->irq2 && !s->done_bits) {
@@ -77,6 +82,9 @@ static void a6700_sabin_write(void *opaque, hwaddr offset, uint64_t value, unsig
         return;
     }
     s->r[offset / 4] = value;
+    if (offset == 0x0C && s->bell) {
+        s->bell(s, value);
+    }
     if (offset == 4) {
         if ((value & 1) && !(old & 1)) {
             int64_t ns = s->run(s);
@@ -86,6 +94,7 @@ static void a6700_sabin_write(void *opaque, hwaddr offset, uint64_t value, unsig
             }
         } else if (!(value & 1)) {
             timer_del(s->timer);
+            s->stay = false;
         }
     }
     a6700_sabin_update(s);
