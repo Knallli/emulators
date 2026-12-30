@@ -8433,6 +8433,7 @@ static uint32_t cp_scene_frame;
  *     same distance at SVR 3 in int-af-1).  [I] so registers count from the next frame start, and the
  *     shutter then needs one more frame than the gains: cp_scene_latch() keeps what the running frame uses.
  */
+#define CP_SGC_VTOTAL     0xF3481020ULL   /* the sensor sync generator's V total */
 #define CP_P2S_V            920
 #define CP_P2S_STILL_UNITS  (2 * CP_P2S_V)
 #define CP_P2S_CG_RATIO     3.0
@@ -8550,7 +8551,19 @@ static struct { double units, next_units, gain, live, movie; } cp_scene_live;
 /* Integration units of the live view registers; 0 while they do not fit together (written one after the other). */
 static double cp_scene_live_units(const uint8_t *r)
 {
-    return MAX(((r[0x12] | r[0x13] << 8) + 1.0) * CP_P2S_V - (r[0x16] | r[0x17] << 8), 0.0);
+    double v = ((r[0x12] | r[0x13] << 8) + 1.0) * CP_P2S_V, shr = r[0x16] | r[0x17] << 8;
+
+    /*
+     * [I] a shutter past the frame's end means SVR and SHR are between two settings (seen after a still: SVR 0 with
+     * the live view's SHR).  The frame then lasts what the sync generator's V total says: in steady live view that
+     * register + 1 is twice (SVR + 1) x CP_P2S_V.
+     */
+    if (shr >= v) {
+        uint32_t vt = address_space_ldl_le(&address_space_memory, CP_SGC_VTOTAL, MEMTXATTRS_UNSPECIFIED, NULL);
+
+        v = MAX(v, ((vt & 0x3FFF) + 1) / 2.0);
+    }
+    return MAX(v - shr, 0.0);
 }
 
 /* Sensor gain times conversion gain. */
