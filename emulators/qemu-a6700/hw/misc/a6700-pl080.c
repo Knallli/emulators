@@ -10,7 +10,14 @@
  * 0xFC0950), 8 / 9 lens UART transmit / receive.
  *
  * Bytes move when the peripheral behind a request line asks (a6700-pl080.h), a block at a time and at once; there is
- * no bus or burst timing [A].  [U] Memory-to-memory channels and peripheral flow control do not run: no user seen.
+ * no bus or burst timing [A].  Peripheral flow control does not run (no user seen) [U].
+ *
+ * [O int-rec-4] A memory-to-memory channel (flow 0) is a linked list of register loads: the CP's VFX look-table
+ * driver (ddl_VfxSetMlut, 0xB96B04) copies a table from CP RAM into the ISP core 5 window at 0xF4509000.. through
+ * channel 5 (items of one word, LLI chained) and waits up to 1000 ticks for the terminal-count interrupt, whose
+ * handler (0xB6703A) calls the driver's callback.  Without the copy no interrupt came, the callback got -7 and the
+ * movie mode change of Capcon never completed.  The whole list is copied when the channel is enabled [A: no bus
+ * timing], one beat per source width, addresses stepping as the control word's increment bits say.
  */
 #include "qemu/osdep.h"
 #include "../arm/a6700-qemu-compat.h"
@@ -159,6 +166,35 @@ static void item_end(int ch)
     }
 }
 
+/* A memory-to-memory channel (flow 0) runs its whole item list at once. */
+static void m2m_run(int ch)
+{
+    uint32_t *c = chan(ch);
+
+    for (unsigned items = 0; a6700_pl080_enabled(ch) && items < (1u << 20); items++) {
+        uint32_t ctrl = c[C_CTRL], beats = ctrl & 0xFFF;
+        unsigned sw = CTRL_SWIDTH(ctrl), dw = CTRL_DWIDTH(ctrl);
+        bool ok = true;
+
+        for (uint32_t i = 0; ok && i < beats; i++) {
+            uint8_t b[4] = {};
+
+            ok = address_space_read(&address_space_memory, c[C_SRC], MEMTXATTRS_UNSPECIFIED, b, sw) == MEMTX_OK &&
+                 address_space_write(&address_space_memory, c[C_DST], MEMTXATTRS_UNSPECIFIED, b, dw) == MEMTX_OK;
+            c[C_SRC] += (ctrl & CTRL_SI) ? sw : 0;
+            c[C_DST] += (ctrl & CTRL_DI) ? dw : 0;
+        }
+        if (!ok) {
+            pl.err[ch / 8] |= 1u << (ch % 8);
+            c[C_CFG] &= ~CFG_E;
+            break;
+        }
+        c[C_CTRL] &= ~0xFFFu;
+        item_end(ch);
+    }
+    irq_update();
+}
+
 bool a6700_pl080_move(int ch, uint8_t *b, uint32_t len)
 {
     uint32_t *c = chan(ch), ctrl = c[C_CTRL];
@@ -251,6 +287,9 @@ static void pl_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             }
         }
         irq_update();
+        if ((val & CFG_E) && CFG_FLOW(val) == 0) {
+            m2m_run(n);
+        }
         if (line >= 0 && client[line].fn) {
             client[line].fn(client[line].opaque);
         }
