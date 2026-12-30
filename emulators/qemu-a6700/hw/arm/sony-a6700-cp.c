@@ -8383,7 +8383,6 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
 
 /* The sensor frame being delivered (CpCev.frames; file scope, not saved). */
 static uint32_t cp_scene_frame;
-static uint32_t cp_scene_v;             /* the camera V that runs (CpCev.frames) */
 
 /*
  * cp-opd (default on): the sensor collects light, and the OPD engine measures it.  Light per pixel, relative to
@@ -8408,8 +8407,8 @@ static uint32_t cp_scene_v;             /* the camera V that runs (CpCev.frames)
  *     gain is not applied ([U]: the one still write seen was 1.0, after the RAW's time).
  * [O] in live view the firmware writes a new shutter one sensor frame (SVR + 1 camera V) before the analogue and
  *     digital gain that go with it (int-mf-1: the product is equal before and after, 1.9 times off in between; the
- *     same distance at SVR 3 in int-af-1).  [I] so the sensor uses the shutter of a frame on the next one and the
- *     gain at once: a live picture takes the integration units of SVR + 1 camera V ago.
+ *     same distance at SVR 3 in int-af-1).  [I] so registers count from the next frame start, and the
+ *     shutter then needs one more frame than the gains: cp_scene_latch() keeps what the running frame uses.
  */
 #define CP_P2S_V            920
 #define CP_P2S_STILL_UNITS  (2 * CP_P2S_V)
@@ -8422,52 +8421,75 @@ static bool cp_opd = true;
 static bool cp_scene_exposed;           /* the three below follow the registers; derived, any value restores */
 static double cp_scene_f;
 static uint8_t cp_scene_lut[256];
-static double cp_scene_units[16];       /* live integration units at the end of the last camera V, by frame; 0: none */
+/* what the running live view sensor frame uses; units 0: nothing latched, the registers count as they are */
+static struct { double units, next_units, gain, live, movie; } cp_scene_live;
 
-/* still_v: the V total of a still frame's readout, 0 for live view; dgain: the picture's gain register, or 0. */
+/* Integration units of the live view registers; 0 while they do not fit together (written one after the other). */
 static double cp_scene_live_units(const uint8_t *r)
 {
-    double units = ((r[0x12] | r[0x13] << 8) + 1.0) * CP_P2S_V - (r[0x16] | r[0x17] << 8);
-
-    return MAX(units, 1.0);
+    return MAX(((r[0x12] | r[0x13] << 8) + 1.0) * CP_P2S_V - (r[0x16] | r[0x17] << 8), 0.0);
 }
 
+/* Sensor gain times conversion gain. */
+static double cp_scene_gain(const uint8_t *r)
+{
+    return 4095.0 / (4095 - MIN(r[0x2E] | (r[0x2F] & 0xF) << 8, 4094)) / (r[0x2D] & 1 ? 1.0 : CP_P2S_CG_RATIO);
+}
+
+static double cp_scene_dgain(hwaddr reg)
+{
+    uint32_t word = address_space_ldl_le(&address_space_memory, reg, MEMTXATTRS_UNSPECIFIED, NULL);
+
+    return cp_dgain && word ? word / 4096.0 : 1.0;      /* 0: not written yet */
+}
+
+/* Camera V number `v` starts; restart: the sensor was stopped before it. */
+static void cp_scene_latch(uint32_t v, bool restart)
+{
+    const uint8_t *r = cp_p2s->sreg;
+    double units = cp_scene_live_units(r);
+
+    if (restart) {
+        cp_scene_live.units = cp_scene_live.next_units = 0;
+    } else if (v % ((r[0x12] | r[0x13] << 8) + 1)) {
+        return;                         /* no frame of the sensor starts in this V */
+    }
+    cp_scene_live.units = cp_scene_live.next_units ? cp_scene_live.next_units : units;
+    cp_scene_live.next_units = units;
+    cp_scene_live.gain = cp_scene_gain(r);
+    cp_scene_live.live = cp_scene_dgain(CP_DGAIN_LIVE);
+    cp_scene_live.movie = cp_scene_dgain(CP_DGAIN_MOVIE);
+}
+
+/* still_v: the V total of a still frame's readout, 0 for live view; dgain: the picture's gain register, or 0. */
 static void cp_scene_expose(unsigned still_v, hwaddr dgain)
 {
     const uint8_t *r = cp_p2s ? cp_p2s->sreg : NULL;
-    unsigned shr, code;
-    double units, f, g = 1.0;
+    unsigned shr;
+    double f, g = 1.0;
 
     if (!cp_opd || !r || !cp_p2s->svalid[0x16] || !cp_p2s->svalid[0x2E]) {
         cp_scene_exposed = false;
         return;
     }
     shr = r[0x16] | r[0x17] << 8;
-    code = MIN(r[0x2E] | (r[0x2F] & 0xF) << 8, 4094);
     if (still_v) {
-        units = MAX((still_v - (double)shr) * CP_P2S_STILL_UNITS / still_v, 1.0);
+        f = MAX((still_v - (double)shr) * CP_P2S_STILL_UNITS / still_v, 1.0) * cp_scene_gain(r);
+    } else if (cp_scene_live.units) {
+        g = dgain == CP_DGAIN_MOVIE ? cp_scene_live.movie : cp_scene_live.live;
+        f = cp_scene_live.units * cp_scene_live.gain;
     } else {
-        unsigned ago = MIN((r[0x12] | r[0x13] << 8) + 1, 15);
-
-        units = cp_scene_units[(cp_scene_v - ago) & 15];
-        if (!units) {                   /* the first frame after a start */
-            units = cp_scene_live_units(r);
-        }
+        g = cp_scene_dgain(dgain);
+        f = MAX(cp_scene_live_units(r), 1.0) * cp_scene_gain(r);
     }
-    f = units * 4095.0 / (4095 - code) / (r[0x2D] & 1 ? 1.0 : CP_P2S_CG_RATIO) / CP_OPD_SCENE / pow(2.0, (a6700_lens_aperture() - 0x1000) / 256.0);
-    if (cp_dgain && dgain) {
-        uint32_t word = address_space_ldl_le(&address_space_memory, dgain, MEMTXATTRS_UNSPECIFIED, NULL);
-
-        g = word ? word / 4096.0 : 1.0;         /* 0: not written yet */
-    }
-    f *= g;
+    f *= g / CP_OPD_SCENE / pow(2.0, (a6700_lens_aperture() - 0x1000) / 256.0);
     if (!cp_scene_exposed || f != cp_scene_f) {
         static unsigned logged;
 
         if (logged++ < 3000) {      /* integration run only, not for main */
             fprintf(stderr, "a6700-scene: %" PRId64 " %s dgain@%08x svr=%u shr=%u cg=%u code=%u g=%.3f f=%.4f\n",
                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), still_v ? "still" : "live", (unsigned)dgain,
-                    r[0x12] | r[0x13] << 8, shr, r[0x2D] & 1, code, g, f);
+                    r[0x12] | r[0x13] << 8, shr, r[0x2D] & 1, r[0x2E] | (r[0x2F] & 0xF) << 8, g, f);
         }
         cp_scene_f = f;
         for (unsigned v = 0; v < 256; v++) {
@@ -9389,7 +9411,6 @@ static void cp_cev_fire(void *opaque)
                 cp_cev_port_end(m, i);
             }
             cp_stp_frame_end();
-            cp_scene_units[cp_scene_v & 15] = cp_scene_live_units(cp_p2s->sreg);
         }
         break;
     case 3:
@@ -9417,13 +9438,10 @@ static void cp_cev_vsync(int64_t now, uint32_t period_ns)
     if (!m || !cp_cev_streaming()) {
         return;
     }
-    if (now - m->vsync_ns > 2 * (int64_t)period_ns) {
-        memset(cp_scene_units, 0, sizeof(cp_scene_units));      /* the sensor was stopped */
-    }
+    cp_scene_latch(m->frames, now - m->vsync_ns > 2 * (int64_t)period_ns);
     m->vsync_ns = now;
     m->period_ns = period_ns;
     m->step = 0;
-    cp_scene_v = m->frames + 1;
     cp_sgc_vsync(now);      /* cp-sgc-irq: groups A and B follow this frame */
     if (!m->frames++) {
         error_printf("a6700-cp-camcore-events: first sensor frame at %" PRId64 " ns, period %u ns\n",
