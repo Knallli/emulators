@@ -24946,7 +24946,7 @@ static void sony_a6700_init(MachineState *machine)
      */
     create_unimplemented_device("a6700-f2", 0xF2000000, 0x04000000);
     if (ms->imola) {
-        a6700_imola_create(sysmem, qdev_get_gpio_in(gic, 41 - 32));
+        a6700_imola_create(sysmem, qdev_get_gpio_in(gic, 41 - 32), a6700_spi0_dev);
     }
     if (ms->sysv_clock) {
         uint64_t tick_ns = ms->sysv_tick_ns;

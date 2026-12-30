@@ -109,6 +109,8 @@ bool a6700_spi0_mem_read(DeviceState *dev, uint64_t addr, unsigned size, uint64_
  * A6700_SPI0_RD_STOP: the VM is stopped (named), no value.  CPU loads keep a6700_spi0_mem_read (all ones on UR).
  */
 enum { A6700_SPI0_RD_OK, A6700_SPI0_RD_UR, A6700_SPI0_RD_STOP };
+void a6700_spi0_set_mem_fill(void (*fill)(uint64_t addr, uint32_t n));
+bool a6700_spi0_mem_peer(DeviceState *dev);
 int a6700_spi0_mem_read_buf(DeviceState *dev, uint64_t addr, uint32_t n, uint8_t *buf);
 /* plan AC.1: data bytes per posted-store record, and the free records left in the AP posted-store queue. */
 #define A6700_SPI0_MEM_REC_BYTES 256

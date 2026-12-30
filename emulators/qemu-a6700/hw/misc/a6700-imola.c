@@ -45,6 +45,8 @@
 #include "a6700-imola.h"
 #include "a6700-imola-avc.h"
 #include "a6700-imola-hevc.h"
+#include "a6700-spi0.h"
+#include "qemu/cutils.h"
 #include "../arm/a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 
 #define IMOLA_CHANNELS   8
@@ -364,6 +366,12 @@ static uint32_t imola_enc_start(A6700Imola *s, int mbox, const uint8_t *cmd)
 
 /* The picture the writer codes and the one a decoder of channel n has (not state a boot checkpoint needs). */
 static ImolaHevcSrc imola_src;
+/*
+ * A unit shown one place after its coding place would need the next picture.  [A] So every reordered unit shows
+ * the input one frame before its display time, from the last three kept here: motion stays even, one frame late.
+ */
+static ImolaHevcSrc imola_hist[IMOLA_CHANNELS][3];
+static DeviceState *imola_link;     /* the SPI0 device that carries the memory link */
 static ImolaHevcRec imola_rec[IMOLA_CHANNELS];
 
 /*
@@ -372,6 +380,29 @@ static ImolaHevcRec imola_rec[IMOLA_CHANNELS];
  * is the one of the CP's movie plane in this model (cp_rc_link10: 4 pixels in 5 bytes, a byte = 4 bit Y over 4 bit
  * Cb / Cr, full-range BT.709).  A buffer nobody has written (all sampled bytes 0) is no picture: grey.
  */
+/*
+ * The pictures the AP's commands name hold nothing in this model: the CP writes its recording pictures into its
+ * own DRAM and no engine moves them.  [O] The ring the commands name is the CP's ring of port +0x380 plus this
+ * constant; [I] so both are one buffer seen from two sides, the CP's probably a window onto the AP's DRAM over
+ * PCIe (its setup is [U]).  [A] The encoder therefore loads the lines it samples from the CP over the memory link.
+ */
+#define IMOLA_CP_VIEW    0x9E400000u
+
+/* One line of the picture at addr from the CP, in the two halves it is written in; false leaves it unread. */
+static bool imola_cp_line(uint32_t addr, uint32_t line_off, uint8_t *line, uint32_t n)
+{
+    if (!imola_link || addr < IMOLA_CP_VIEW || n != 4800 || !a6700_spi0_mem_peer(imola_link)) {
+        return false;
+    }
+    for (uint32_t at = 0; at < n; at += n / 2) {
+        if (a6700_spi0_mem_read_buf(imola_link, addr - IMOLA_CP_VIEW + line_off + at, n / 2, line + at) !=
+            A6700_SPI0_RD_OK) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void imola_hevc_source(const ImolaCh *c, uint32_t addr)
 {
     unsigned bw = (c->hevc.width + 31) / 32, bh = (c->hevc.height + 31) / 32, shift = c->hevc.depth - 8;
@@ -379,12 +410,21 @@ static void imola_hevc_source(const ImolaCh *c, uint32_t addr)
                 imola_ram_ok(addr, (size_t)c->in_line * c->in_height);
     g_autofree uint8_t *line = read ? g_malloc(c->in_line) : NULL;
     unsigned any = 0;
+    bool far = false;
 
     for (unsigned y = 0; y < bh; y++) {
         if (read) {
-            address_space_read(&address_space_memory,
-                               IMOLA_DRAM + addr + (uint64_t)c->in_line * MIN(32 * y + 16, c->in_height - 1),
-                               MEMTXATTRS_UNSPECIFIED, line, c->in_line);
+            uint32_t off = c->in_line * MIN(32 * y + 16, c->in_height - 1);
+
+            if (!far) {
+                address_space_read(&address_space_memory, IMOLA_DRAM + addr + off, MEMTXATTRS_UNSPECIFIED, line,
+                                   c->in_line);
+                /* the first line holds nothing here: take the picture from the CP's side */
+                far = !y && buffer_is_zero(line, c->in_line);
+            }
+            if (far && !imola_cp_line(addr, off, line, c->in_line)) {
+                memset(line, 0, c->in_line);
+            }
         }
         for (unsigned x = 0; x < bw; x++) {
             size_t at = (size_t)y * IMOLA_HEVC_GRID + x;
@@ -451,7 +491,15 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
 
             imola_hevc_source(c, imola_ram_ok(par, 4) ? imola_ldl(par) : 0);
         }
-        slice = imola_hevc_slice(&c->hevc, idr, disp, c->prev_poc, &imola_src, &imola_rec[id & 7], au + head,
+        const ImolaHevcSrc *src = &imola_src;
+
+        if (c->reorder) {
+            unsigned age = MIN(pos + 1 - disp, c->pic);
+
+            imola_hist[id & 7][c->pic % 3] = imola_src;
+            src = &imola_hist[id & 7][(c->pic - age) % 3];
+        }
+        slice = imola_hevc_slice(&c->hevc, idr, disp, c->prev_poc, src, &imola_rec[id & 7], au + head,
                                  slice_cap);
         c->prev_poc = disp;
     } else {
@@ -689,8 +737,9 @@ static const MemoryRegionOps imola_mbox_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-void a6700_imola_create(MemoryRegion *sysmem, qemu_irq irq)
+void a6700_imola_create(MemoryRegion *sysmem, qemu_irq irq, DeviceState *link)
 {
+    imola_link = link;
     A6700Imola *s = g_new0(A6700Imola, 1);
 
     s->irq = irq;

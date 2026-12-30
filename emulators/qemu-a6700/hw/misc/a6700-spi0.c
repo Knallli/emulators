@@ -1020,6 +1020,22 @@ static void spi0_mem_rx(A6700Spi0State *s, int64_t stamp, uint8_t kind, uint64_t
  * CP: a load, answered at once from the paused CP (no queueing).  RAM only; the stored bytes that are
  * still queued overlay the memory (plan Q.3).  A running CP refuses, and the AP stops.
  */
+static void (*spi0_mem_fill)(uint64_t addr, uint32_t n);
+
+/* The CP machine draws what it has not drawn yet before a load from the other end reads it. */
+void a6700_spi0_set_mem_fill(void (*fill)(uint64_t addr, uint32_t n))
+{
+    spi0_mem_fill = fill;
+}
+
+/* Whether a load over the memory link can be sent from this end (the AP, peer greeted, pcie-mem-link on). */
+bool a6700_spi0_mem_peer(DeviceState *dev)
+{
+    A6700Spi0State *s = A6700_SPI0(dev);
+
+    return !spi0_mem_dead && spi0_mem_ready(s) && s->role == A6700_SPI0_ROLE_MASTER;
+}
+
 static void spi0_mem_answer(A6700Spi0State *s, uint64_t addr, uint32_t n)
 {
     uint8_t out[4 + SPI0_MEM_RD_MAX];
@@ -1039,6 +1055,9 @@ static void spi0_mem_answer(A6700Spi0State *s, uint64_t addr, uint32_t n)
                          (uint32_t)addr);
         }
     } else {
+        if (spi0_mem_fill) {
+            spi0_mem_fill(addr, n);
+        }
         address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, out + 4, n);
         spi0_mem_overlay(&spi0_mrq, addr, out + 4, n);
     }

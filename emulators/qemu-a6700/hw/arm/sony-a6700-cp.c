@@ -7837,6 +7837,7 @@ static char *cp_sio_link_chardev;
  * the CP's PRSNT net (P0.21) is a LINE frame to the AP.  Q.2 cp-pcie-b-alias: a CPU-only view with the
  * RAM at 0xB_0000_0000 + base (only the CPUs link it).  Q.3 pcie-mem-link: the MEM frames of the link.
  */
+static void cp_rec_fill(uint64_t addr, uint32_t n);
 static bool cp_pcie_prsnt_net = true;
 static bool cp_pcie_prsnt_explicit;
 static bool cp_pcie_mem_link = true;
@@ -7982,6 +7983,7 @@ static void cp_create_spi0(SonyA6700CpState *s, DeviceState *gpio, DeviceState *
     a6700_spi0_set_boundary_apply(cp_spi0_boundary_apply);   /* resolved at init; the HELLO version depends on it */
     a6700_spi0_set_prsnt(cp_pcie_prsnt_net);                 /* plan Q.1 */
     a6700_spi0_set_mem_link(cp_pcie_mem_link);               /* plan Q.3: HELLO version 3 */
+    a6700_spi0_set_mem_fill(cp_rec_fill);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xF1017000ULL);
     qdev_connect_gpio_out_named(gpio, "drive", ack, qdev_get_gpio_in_named(dev, "line-in", 0));
@@ -9892,6 +9894,45 @@ static const char *cp_rec_render(const uint32_t *rd, uint32_t lines)
         }
     }
     return NULL;
+}
+
+/*
+ * A load by the AP from a recording buffer (its video encoder, a6700-imola.c): the bytes of the one line it asks
+ * for are drawn first, as above.  Lines of the same scene rows are drawn once per guest time.
+ */
+static void cp_rec_fill(uint64_t addr, uint32_t n)
+{
+    static uint8_t kept[2][CP_REC_LINE / 2];
+    static uint64_t key[2];
+    static int64_t at[2];
+
+    for (unsigned i = 0; i < ARRAY_SIZE(cp_rec_buf); i++) {
+        uint64_t off = addr - cp_rec_buf[i];
+        uint32_t y = off / CP_REC_LINE, b = off % CP_REC_LINE, h = b / (CP_REC_LINE / 2);
+        unsigned sy;
+        uint64_t k;
+
+        if (!cp_rec_buf[i] || addr < cp_rec_buf[i] || y >= 2160 || n != CP_REC_LINE / 2 || b % n) {
+            continue;
+        }
+        cp_scene_expose(0, CP_DGAIN_MOVIE);
+        sy = cp_scene_isp_y(y, 2160);
+        k = 1ULL << 32 | cp_scene_row(sy) << 8 | cp_scene_row(sy + 1);
+        if (key[h] != k || at[h] != qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
+            for (uint32_t j = 0; j < n / 5 * 4; j += 2) {
+                uint32_t x = h * (n / 5 * 4) + j;
+                uint8_t rgb[2][3];
+
+                cp_scene_isp(x, y, CP_REC_LINE / 5 * 4, 2160, rgb[0]);
+                cp_scene_isp(x + 1, y, CP_REC_LINE / 5 * 4, 2160, rgb[1]);
+                cp_yc4_pack(rgb, kept[h] + j / 4 * 5 + (j & 2));
+            }
+            key[h] = k;
+            at[h] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        }
+        address_space_write(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED, kept[h], n);
+        return;
+    }
 }
 
 static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc, const uint32_t *kwk)
