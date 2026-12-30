@@ -3779,6 +3779,96 @@ static void cp_mtg_recv_create(CpRegs *pipe, DeviceState *gic, uint32_t probe_pe
 }
 
 /*
+ * cp-audio frame counter, 0xF48ABE00 (cp-audio): [O] init 0xB4E51E: +04 = 0, +00 = 1, +04 = 1, +00 = 0; the audio
+ * service reads +14 once per tick (0xB53A10) and wants 0x320 once, then 0x321 four times (0xB527B0, 0x51464C), i.e.
+ * the samples of 800.8 per field at 48 kHz, 59.94 Hz [O table 0x511DD0].  Model: +00 bit 0 zeroes the count, +04
+ * bit 0 lets it run; the count is the number of MTG RECV ticks (cp-mtg-recv-tick, frame counter 0xF54115BC) since
+ * then, times the samples per period, computed on read.  [I] the RECV tick is the one the audio service follows (the
+ * SYS_EVENT tick both ADF callbacks wait for); [U] camera V and panel V are not excluded.
+ */
+#define CP_AFC_BASE         0xF48ABE00ULL
+#define CP_AFC_HZ           48000ULL
+
+typedef struct CpAudioFc {
+    MemoryRegion mr;
+    uint32_t r[8];
+    uint32_t base;              /* tick counter when the count started */
+    uint32_t held;              /* ticks counted while stopped */
+} CpAudioFc;
+
+static uint32_t cp_audio_fc_ticks(const CpAudioFc *s)
+{
+    return cp_mtg ? (cp_mtg->pipe_r[CP_MTG_COUNT_OFF >> 2] - s->base) & 0xFFFFFF : 0;
+}
+
+static uint64_t cp_audio_fc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    CpAudioFc *s = opaque;
+    uint64_t clocks;
+
+    if (offset != 0x14 || !cp_mtg) {
+        return s->r[offset / 4];
+    }
+    clocks = (cp_mtg->pipe_r[CP_MTG_PERIOD_OFF >> 2] & 0x3FFFFF) + 1;
+    return (uint32_t)((s->r[1] & 1 ? cp_audio_fc_ticks(s) : s->held) * clocks * CP_AFC_HZ / CP_MTG_CLK_HZ);
+}
+
+static void cp_audio_fc_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    CpAudioFc *s = opaque;
+    bool was = s->r[1] & 1;
+
+    s->r[offset / 4] = value;
+    if (offset == 0x04 && was != (value & 1)) {
+        if (was) {
+            s->held = cp_audio_fc_ticks(s);
+        } else {
+            s->base = (cp_mtg ? cp_mtg->pipe_r[CP_MTG_COUNT_OFF >> 2] : 0) - s->held;
+        }
+    } else if (offset == 0 && (value & 1)) {
+        s->held = 0;
+        s->base = cp_mtg ? cp_mtg->pipe_r[CP_MTG_COUNT_OFF >> 2] : 0;
+    }
+}
+
+static const MemoryRegionOps cp_audio_fc_ops = {
+    .read = cp_audio_fc_read,
+    .write = cp_audio_fc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static const VMStateDescription vmstate_cp_audio_fc = {
+    .name = "a6700-cp-audio-fc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(r, CpAudioFc, 8),
+        VMSTATE_UINT32(base, CpAudioFc),
+        VMSTATE_UINT32(held, CpAudioFc),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void cp_audio_fc_reset(void *opaque)
+{
+    CpAudioFc *s = opaque;
+
+    memset(s->r, 0, sizeof(s->r));
+    s->base = s->held = 0;
+}
+
+static void cp_audio_fc_create(MemoryRegion *sysmem, int priority)
+{
+    CpAudioFc *s = g_new0(CpAudioFc, 1);
+
+    memory_region_init_io(&s->mr, NULL, &cp_audio_fc_ops, s, "cp-audio-fc", sizeof(s->r));
+    memory_region_add_subregion_overlap(sysmem, CP_AFC_BASE, &s->mr, priority);
+    vmstate_register(NULL, (int)(CP_AFC_BASE >> 4), &vmstate_cp_audio_fc, s);
+    qemu_register_reset(cp_audio_fc_reset, s);
+}
+
+/*
  * E9598 cp-vph-sync=on (opt-in, default off): the hardware behind the VPH vertical-sync callbacks
  * (analysis/notes/e9598/vph_sync_impl.md).  Contract derived from cpapp-b.bin only:
  *   [O] ISRs 0xBC72AA ("VPH_NTSCV") / 0xBC7370 ("VPH_PALV") read and acknowledge no register; the
@@ -16023,6 +16113,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     }
     if (s->cp_audio) {
         a6700_cpaudio_create(sysmem, 2);    /* above cp-store-f48a1 */
+        cp_audio_fc_create(sysmem, 2);      /* above cp-store-f48ab */
         error_printf("sony-a6700-cp: cp-audio=on: audio DMA 0xF48A1000, 48 kHz, silence [A]\n");
     }
     if (s->cp_sacore) {
