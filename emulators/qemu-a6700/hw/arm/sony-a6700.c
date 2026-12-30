@@ -5811,12 +5811,17 @@ static DeviceState *a6700_create_adc(MemoryRegion *sysmem, DeviceState *gic,
 #define A6700_SYSV_CAMV_GIC_INPUT (A6700_SYSV_CAMV_INTID - 32)
 /*
  * One tick is one camera V, 59.94 Hz, as the CP's camera V (33366 counts of its 2 MHz FRC).  The counter at +0x108
- * runs at twice that rate.  [O] av-cam's lib_vfc advances the count by 1, 2 or 4 per frame by frame rate code
- * (table 0xffffffc00132c7d0), and the CP's movie frames at 60 p carry due counts 2 apart, so the unit is 1/119.88 s.
- * [A] the model adds 2 per tick; the count starts with the block's reset.
+ * counts in the unit of CP MTG VFC counter 7, +1 per tick (1/59.94 s).
+ *   [O] the generator is started by av-cam 0x1B6604: +0x110 := count (the CP time stamp count, 0x1FD = 509 at the
+ *       start in the runs) and then the strobe +0x84 := 1; the ISR 0x1B6280 reads +0x108 into the same word
+ *       0xffffffc001ba3c64 that the CP's time stamp messages (counter 7, +1 per V) write after the generator stops.
+ *       So +0x110 is the load value and +0x84 the load strobe, and the AP count and the CP count are one time base.
+ *   [O] the frame dues on the AP are stamp + 2 with the stamp made on the CP from counter 7 (int-due-1b/1e/1f); an
+ *       earlier +2 per tick only matched stamps that the CP made too large (RECV capture latch was 0).
+ *   [A] +1 per tick from the load; the count starts with the block's reset until the first strobe.
  */
 #define A6700_SYSV_TICK_NS_DEFAULT 16683333ULL
-#define A6700_SYSV_COUNTS_PER_TICK 2
+#define A6700_SYSV_COUNTS_PER_TICK 1
 #define A6700_SYSV_STATUS_BIT  (1u << 8)         /* +0x00, W1C */
 #define A6700_SYSV_ENABLE_BIT  (1u << 8)         /* +0x08 */
 #define A6700_SYSV_FIELD_BIT   (1u << 0)         /* +0x28 */
@@ -5951,8 +5956,7 @@ static void a6700_sysv_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         break;
     case 0x084:
         s->regs[off >> 2] = v;
-        qemu_log_mask(LOG_UNIMP, "a6700-sysv: start strobe +0x84 <- 0x%08x "
-                      "(logged, no completion)\n", v);
+        s->counter = s->regs[0x110 / 4];    /* [O] load strobe: +0x110 is the load value, see above */
         break;
     case 0x094:
     case 0x108:
