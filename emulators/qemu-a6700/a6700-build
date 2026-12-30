@@ -15,7 +15,14 @@
 # <build root>/src/q11.1.4-<C12>/ (built at <build root>/src/q11.1.4-work and renamed; one build at a time).
 #
 # Environment: PRISM_RESEARCH_ROOT, A6700_QEMU_BUILD (build root; see build_qemu.sh), A6700_CCACHE=0 (no
-# compiler cache), A6700_CCACHE_DIR (cache directory; default <build root>/ccache).
+# compiler cache), A6700_CCACHE_DIR (cache directory; default <build root>/ccache), A6700_PGO=0 (plain -O2 build: the
+# link takes seconds instead of a minute; the simulator runs about a fifth slower, the guest is the same).
+#
+# On Apple silicon the build is optimised with the profile pgo/a6700.profdata.xz (thin LTO, for the M1 and later). The
+# profile is a boot with live view, two photos and a movie; it holds counters of QEMU functions and nothing of the
+# guest. It need not follow each change of the sources: a function that changed is compiled without it. To make a new
+# one: configure with -fprofile-generate in --extra-cflags and --extra-ldflags, run with
+# LLVM_PROFILE_FILE=<dir>/%p%c.profraw, then xcrun llvm-profdata merge --sparse and xz -9e.
 set -e
 
 # The same sources give the same binary (the boot checkpoints are bound to its hash): QEMU's decodetree writes its
@@ -162,10 +169,23 @@ done < "$EH/sources.txt"
 # Build identity (struct hashes, core tree hash) of the tree, as build_qemu.sh does.
 python3 "$HERE/build_info.py" gen "$SRC"
 
+# The optimised build (see the head of this file); another compiler that cannot read the profile gets the plain one.
+OPT_ARGS=""; OPT_CFLAGS=""; PROF="$SRC/a6700.profdata"
+if [ "${A6700_PGO:-1}" != 0 ] && [ "$(uname -sm)" = "Darwin arm64" ] && [ -f "$EH/pgo/a6700.profdata.xz" ] \
+   && xz -dc "$EH/pgo/a6700.profdata.xz" > "$PROF" \
+   && echo 'int a6700;' | cc -x c -c -mcpu=apple-m1 "-fprofile-use=$PROF" -o /dev/null - 2>/dev/null; then
+  OPT_ARGS="--enable-lto -Db_lto_mode=thin --disable-stack-protector --disable-qom-cast-debug"
+  OPT_CFLAGS="-mcpu=apple-m1 -fprofile-use=$PROF -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin"
+  echo "a6700-build: optimised with the profile (A6700_PGO=0: plain)"
+else
+  echo "a6700-build: plain build, no profile"
+fi
+
 # Configure and build with build_qemu.sh's arguments.
 mkdir -p "$SRC/build"; cd "$SRC/build"
 ../configure --target-list=aarch64-softmmu --disable-docs --disable-user --disable-tools --disable-guest-agent \
   --disable-gtk --disable-sdl --disable-vnc --disable-opengl --disable-curses --disable-werror --disable-pvg \
+  $OPT_ARGS "--extra-cflags=$OPT_CFLAGS" \
   > "$ARCH/configure.log" 2>&1 || { tail -20 "$ARCH/configure.log" >&2; echo "a6700-build: configure failed (exit 2)" >&2; exit 2; }
 if command -v nproc >/dev/null 2>&1; then JOBS=$(nproc); else JOBS=$(sysctl -n hw.ncpu); fi
 ninja -j"$JOBS" qemu-system-aarch64
@@ -219,9 +239,9 @@ keep_tree; SRC="$FINAL_SRC"
 
 # Build record (a6700-build/1).
 python3 - "$DEST" "$BUILD_ID" "$REV_SHA" "$HEAD_SHA" "$EPATH" "$TARSHA" "$PDIR" "$SRC" "$SHA" \
-  "$(cat "$SRC/VERSION")" "$(uname -srm)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SRC/build" <<'PY'
+  "$(cat "$SRC/VERSION")" "$(uname -srm)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SRC/build" "$OPT_ARGS $OPT_CFLAGS" <<'PY'
 import hashlib, json, os, sys
-(dest, build_id, rev, head, epath, tarsha, pdir, src, sha, version, host, created, bdir) = sys.argv[1:14]
+(dest, build_id, rev, head, epath, tarsha, pdir, src, sha, version, host, created, bdir, opt) = sys.argv[1:15]
 
 def sha_file(path):
     with open(path, "rb") as fh:
@@ -242,7 +262,7 @@ doc = {"schema": "a6700-build/1", "build_id": build_id,
        "patches": patches, "series_sha256": sha_file(os.path.join(pdir, "series")),
        "configure": ["--target-list=aarch64-softmmu", "--disable-docs", "--disable-user", "--disable-tools",
                      "--disable-guest-agent", "--disable-gtk", "--disable-sdl", "--disable-vnc",
-                     "--disable-opengl", "--disable-curses", "--disable-werror", "--disable-pvg"],
+                     "--disable-opengl", "--disable-curses", "--disable-werror", "--disable-pvg"] + opt.split(),
        "host": host,
        "binary": {"file": "qemu-system-aarch64", "sha256": sha, "bytes": os.path.getsize(binary)},
        "machine_identity": ident, "plugins": plugins, "src_tree": src, "created_utc": created}
