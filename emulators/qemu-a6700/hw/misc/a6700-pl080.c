@@ -174,7 +174,7 @@ static void m2m_run(int ch)
     for (unsigned items = 0; a6700_pl080_enabled(ch) && items < (1u << 20); items++) {
         uint32_t ctrl = c[C_CTRL], beats = ctrl & 0xFFF;
         unsigned sw = CTRL_SWIDTH(ctrl), dw = CTRL_DWIDTH(ctrl);
-        bool ok = true;
+        bool ok = sw == dw;             /* [U] a list that changes the width: no user seen, ends with an error */
 
         for (uint32_t i = 0; ok && i < beats; i++) {
             uint8_t b[4] = {};
