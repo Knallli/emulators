@@ -186,9 +186,17 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
         p->drive = 0;
         out[0] = 0;
         return 1;
-    case 0x1D: {                /* [I] move to a position (+0), answered like 0x1F when there */
-        uint16_t to = tx[0] | tx[1] << 8;
+    case 0x1D: {                /* [I] move (+0 value, +3 flags), answered like 0x1F when there */
+        int to = tx[0] | tx[1] << 8;
 
+        /*
+         * [O] flags bits 0..1 = 3: the value is a distance, bits 6..7 the direction (0xA41DCE); the CP's move to the
+         * focus it found in AF-S.  [I] direction 1 is upward, 2 downward.  [I] the distance is in the lens's depth unit
+         * of block 0x42, which the CP doubles into positions (0x135D18): it sends half the way.
+         */
+        if ((tx[3] & 3) == 3) {
+            to = p->focus + (tx[3] >> 6 == 2 ? -2 : 2) * to;
+        }
         p->target[1] = to < FOCUS_MIN ? FOCUS_MIN : to > FOCUS_MAX ? FOCUS_MAX : to;
         p->drive = 3;
         p->owed++;
@@ -208,7 +216,7 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
          */
         p->speed = tx[1] | tx[2] << 8;
         if (!p->speed) {
-            p->drive = 0;
+            p->drive = p->drive == 3 ? 3 : 0;   /* a move to a focus (0x1D) goes on */
         } else if (p->drive == 1 || p->drive == 2) {
             p->step = abs(p->speed) * FOCUS_SPEED / 16;
         } else {
