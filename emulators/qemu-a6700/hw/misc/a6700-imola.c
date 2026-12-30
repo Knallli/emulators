@@ -98,7 +98,7 @@ typedef struct {
     uint8_t stream;                     /* the codec of the running sequence */
     ImolaAvc avc;
     ImolaHevc hevc;
-    uint32_t pts_step;                  /* 90 kHz ticks per picture */
+    uint32_t pts_num, pts_den;          /* 90 kHz ticks per picture as a fraction: 1501.5 at 59.94 Hz */
     uint32_t period;                    /* an IDR every this many pictures, 0 = the first only [A] */
     bool reorder;                       /* HEVC with M > 1: decode order differs from display order */
     uint32_t prev_poc;                  /* display position of the unit decoded before */
@@ -315,7 +315,7 @@ static uint32_t imola_enc_start(A6700Imola *s, int mbox, const uint8_t *cmd)
         valid = imola_avc_valid(a);
         nuit = a->nuit;
         tick = a->timescale;
-        c->pts_step = valid ? (uint64_t)180000 * nuit / tick : 0;   /* [A] the AVC tick is half a picture */
+        c->pts_num = 180000 * nuit;     /* [A] the AVC tick is half a picture */
     } else {
         /* [A] the HEVC block (E6700073): chroma_format_idc and 0 / 1 = 8 / 10 bit, profile and level idc as
          * the standard has them (level 30 * L); a profile that does not fit the format is replaced by the format's */
@@ -336,7 +336,7 @@ static uint32_t imola_enc_start(A6700Imola *s, int mbox, const uint8_t *cmd)
         }
         nuit = h->nuit;
         tick = h->timescale;
-        c->pts_step = valid ? (uint64_t)90000 * nuit / tick : 0;     /* [A] the HEVC tick is one picture */
+        c->pts_num = 90000 * nuit;      /* [A] the HEVC tick is one picture */
     }
     if (!valid) {
         qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: start: %ux%u, tick %u/%u (codec %u, block %02x %02x %02x %02x) is not a stream the writer can code\n",
@@ -348,6 +348,7 @@ static uint32_t imola_enc_start(A6700Imola *s, int mbox, const uint8_t *cmd)
     } else {
         c->period = lduw_le_p(cp + 0x1c) ? lduw_le_p(cp + 0x1c) : lduw_le_p(cp + 0x1a);
     }
+    c->pts_den = tick;
     c->pts0 = ((uint64_t)(uint32_t)ldl_le_p(cp + 4) << 32 | (uint32_t)ldl_le_p(cp + 8)) ?: 90000;
     c->reorder = c->stream == IMOLA_CODEC_HEVC && cp[0x18] > 1;
     c->in_width = ldl_le_p(bb + 0xc);
@@ -547,8 +548,10 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
     }
 
     /* [I] the record is the 6400's access unit record moved by 0x10 (E6700073): PTS, DTS, ids, flags */
-    dts = c->pts0 + (uint64_t)c->pic * c->pts_step - (c->reorder ? 2ULL * c->pts_step : 0);
-    pts = c->pts0 + (uint64_t)(c->pic - pos + disp) * c->pts_step;
+    /* The writer cuts the sound at these times, so they must not drift: a step rounded to 1501 repeated 16 samples
+     * per 60 pictures [O int-mic-2]. */
+    dts = c->pts0 + muldiv64(c->pic, c->pts_num, c->pts_den) - (c->reorder ? muldiv64(2, c->pts_num, c->pts_den) : 0);
+    pts = c->pts0 + muldiv64(c->pic - pos + disp, c->pts_num, c->pts_den);
     stl_le_p(info + 0, head ? wp : 0);
     stl_le_p(info + 4, head);
     stl_le_p(info + 8, wp + a_head);
