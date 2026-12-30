@@ -9110,20 +9110,36 @@ static void cp_fopd_result(void)
     }
 }
 
+static bool cp_fopd_open;      /* [I] the start event of this frame was raised: its end follows */
+
 static void cp_cev_fopd_frame(bool end)
 {
     CpRegs *f = cp_cev_regs[CEV_PIG];
 
-    /* [I] the sensor delivers one frame per SVR + 1 camera V (registers 0x12/13, cp_scene_expose()). */
+    /*
+     * [O] the start callback 0x84CDA2 and the end callback 0x84CDE8 pair up the frame record, so the end acts only
+     * for a start that passed.  [I] the sensor delivers one frame per SVR + 1 camera V (registers 0x12/13,
+     * cp_scene_expose()); SVR may change between the two events, which the latch ignores.
+     */
+    if (end) {
+        if (!cp_fopd_open) {
+            return;
+        }
+        cp_fopd_open = false;
+        if (f && (f->r[CP_CEV_FOPD_GO >> 2] & 1)) {
+            cp_fopd_result();
+            cp_cev_set(f, CP_FOPD0_STAT, CP_FOPD0_ENABLE, BIT(6));
+            cp_cev_set(f, CP_FOPD0_STAT, CP_FOPD0_ENABLE, BIT(9));
+        }
+        return;
+    }
     if (cp_p2s && cp_p2s->svalid[0x12] && (cp_cev->frames - 1) % ((cp_p2s->sreg[0x12] | cp_p2s->sreg[0x13] << 8) + 1)) {
         return;
     }
     if (cp_fopd_events && f && (f->r[CP_CEV_FOPD_GO >> 2] & 1)) {
-        if (end) {
-            cp_fopd_result();
-        }
-        cp_cev_set(f, CP_FOPD0_STAT, CP_FOPD0_ENABLE, BIT(end ? 6 : 0));
-        cp_cev_set(f, CP_FOPD0_STAT, CP_FOPD0_ENABLE, BIT(end ? 9 : 3));
+        cp_fopd_open = true;
+        cp_cev_set(f, CP_FOPD0_STAT, CP_FOPD0_ENABLE, BIT(0));
+        cp_cev_set(f, CP_FOPD0_STAT, CP_FOPD0_ENABLE, BIT(3));
     }
 }
 
