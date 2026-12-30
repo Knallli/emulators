@@ -53,8 +53,10 @@ typedef struct A6700LensProto {
     bool mask_valid;
     uint16_t av, focus;
     uint16_t target[2];         /* of the running scan drive */
-    uint8_t drive;              /* target being approached + 1; 0: at rest */
+    uint8_t drive;              /* target being approached + 1; 4: the speed drive of 0x3C; 0: at rest */
     uint16_t step;              /* units per sensor frame of the scan leg: the command's lead-in */
+    uint16_t unit;              /* position units per sensor frame of one speed unit, of the last scan; 0: none yet */
+    int16_t speed;              /* of 0x3C, signed, in 1/16 speed units */
     uint8_t phase;              /* of the scan leg, in per-V block 0x43: 1 first V, 2 running, 3 last */
     uint8_t owed, owed_id;      /* replies due when the drive ends, and their item */
     uint8_t cmd_type, cmd_seq;  /* of the last command frame with a drive */
@@ -175,6 +177,9 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
                 p->target[i] = p->target[i] < FOCUS_MIN ? FOCUS_MIN :
                                p->target[i] > FOCUS_MAX ? FOCUS_MAX : p->target[i];
             }
+            if (tx[3] & 0x3f) {
+                p->unit = p->step / (tx[3] & 0x3f);
+            }
             p->drive = 1;
             p->owed++;
             p->owed_id = id;
@@ -199,6 +204,19 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
         out[0] = 0;
         return 1;
     case 0x3C:
+        /*
+         * [O] the drive by speed the CP steers with after a scan (0xA409F4, sent from 0x9C2AD6): +0 bits 0..1 mode 1,
+         * bits 2..3 a sequence, +1 signed speed, negative towards lower positions; the CP says "in focus" when it
+         * orders the move to the peak and checks no lens state (0x3BEAE8).  The speed is 16 x the speed word of 0x1F
+         * [I, 0xA2EE5A].  [A] it runs until speed 0, a stop or another drive, at the position units per speed unit of
+         * the last scan (the focus depth before one).
+         */
+        p->speed = tx[1] | tx[2] << 8;
+        if (p->speed) {
+            p->drive = 4;
+        } else if (p->drive == 4) {
+            p->drive = 0;
+        }
         memset(out, 0, 3);
         return 3;
     case 0x2E:                  /* [U] what it asks; answered with the aperture code [A] */
@@ -222,6 +240,13 @@ static inline void a6700_lens_drive(A6700LensProto *p, bool frame)
     int d, step = FOCUS_STEP, leg = p->drive;
 
     if (!leg) {
+        p->phase = 0;
+        return;
+    }
+    if (leg == 4) {
+        d = frame ? p->speed * (p->unit ? p->unit : FOCUS_DEPTH) / 16 : 0;
+        d += p->focus;
+        p->focus = d < FOCUS_MIN ? FOCUS_MIN : d > FOCUS_MAX ? FOCUS_MAX : d;
         p->phase = 0;
         return;
     }
@@ -382,7 +407,7 @@ static inline int a6700_lens_reply(A6700LensProto *p, const uint8_t *f, unsigned
 /* The late reply to 0x1F, once the drive has ended or was stopped.  Returns the length or 0. */
 static inline int a6700_lens_scan_frame(A6700LensProto *p, uint8_t *out)
 {
-    if (!p->owed || p->drive || p->phase) {    /* after the V that reports the last frame */
+    if (!p->owed || (p->drive && p->drive != 4) || p->phase) {    /* after the V that reports the last frame */
         return 0;
     }
     p->owed--;
