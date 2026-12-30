@@ -9418,12 +9418,13 @@ static void cp_cev_set(CpRegs *r, hwaddr word, hwaddr enable, uint32_t bit)
  * real scan these rings stay at zero [O real RAM dump, shape only], so they read 0 [I].  The finder's twelve bit
  * register (0x1398, area-0 level) peaks at its limit in the real scan [O]; here every non-zero register follows one curve:
  * a peak at the scene's distance over a floor, 1 / (1 + (d / CP_FOPD_DEPTH)^2) for d = |lens position - scene
- * distance| [A].  Peak sizes are of the order the real rings show (hundreds to thousands) [A], not the former 10^5.
+ * distance|, scaled down with the line's gradient at the current exposure below CP_FOPD_GRAD [A].  Peak sizes are of the order the real rings show (hundreds to thousands) [A], not the former 10^5.
  * 's' stays the scene's mean luma times 0x1000 (a luma sum, no focus).  The picture is not blurred.
  */
 #define CP_FOPD_RESULT      0xF3581000ULL
 #define CP_FOPD_PIXELS      0x1000
 #define CP_FOPD_DEPTH       100.0   /* [A] lens codes: about one record step of a scan (a6700-lens-proto.h) */
+#define CP_FOPD_GRAD        256.0   /* [A] the line's gradient from which the level and count registers reach their peak */
 #define CP_FOPD_FLOOR       0.05    /* [A] share of the peak left far from the scene */
 static const char cp_fopd_kind[] =
     "vvcbzcvczsvcvcsszcvcssvcvcssvzvcvvcvcssvvvcvvcvcssvvvcvvcvcssvcvcssvcvcsszzvcssv"
@@ -9437,7 +9438,8 @@ static void cp_fopd_result(void)
 {
     uint32_t grad = 0, mean = 0;    /* of one picture line above the moving square, at the current exposure */
     double d = ((double)a6700_lens_focus() - cp_lens_scene) / CP_FOPD_DEPTH;
-    double shape = CP_FOPD_FLOOR + (1.0 - CP_FOPD_FLOOR) / (1.0 + d * d);
+    double focus = CP_FOPD_FLOOR + (1.0 - CP_FOPD_FLOOR) / (1.0 + d * d);
+    double shape;
     int was = cp_scene_luma(0, 100, 640, 424);
 
     for (unsigned x = 1; x < 640; x++) {
@@ -9448,10 +9450,11 @@ static void cp_fopd_result(void)
         was = y;
     }
     mean /= 639;
+    shape = focus * MIN(1.0, grad / CP_FOPD_GRAD);     /* a dark or flat line has no contrast to detect */
     for (unsigned i = 0; i < sizeof(cp_fopd_kind) - 1; i++) {
         char k = cp_fopd_kind[i];
         /* [A] peak sizes: 'v' 32 x the picture's gradient, 'c' 1500, 'b' 200, 'e' 0xFFF */
-        uint32_t val = k == 'v' ? grad * 32 * shape : k == 'c' ? 1500 * shape : k == 'b' ? 200 * shape :
+        uint32_t val = k == 'v' ? grad * 32 * focus : k == 'c' ? 1500 * shape : k == 'b' ? 200 * shape :
                        k == 'e' ? 0xFFF * shape : k == 's' ? mean * CP_FOPD_PIXELS : 0;
 
         if (k != '.') {
