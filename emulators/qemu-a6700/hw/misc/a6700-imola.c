@@ -77,7 +77,7 @@
 #define IMOLA_MSG_BSO_DONE   2
 #define IMOLA_MSG_STOP_DONE  3
 #define IMOLA_CODEC_AVC  1             /* [O] the codec parameter block layout the logger picks (121e788) */
-#define IMOLA_CODEC_HEVC 2             /* [O] likewise; the layout of the HEVC block is in sw/recording.md 2.1 */
+#define IMOLA_CODEC_HEVC 2             /* [O] likewise (E6700073) */
 #define IMOLA_START_NS   (1 * SCALE_MS)    /* [A] start done after the command */
 #define IMOLA_PIC_NS     (2 * SCALE_MS)    /* [A] picture done after the command */
 #define IMOLA_NAL_INFO   0x4c          /* [O] size of the nal_info block (1223590) */
@@ -317,7 +317,7 @@ static uint32_t imola_enc_start(A6700Imola *s, int mbox, const uint8_t *cmd)
         tick = a->timescale;
         c->pts_step = valid ? (uint64_t)180000 * nuit / tick : 0;   /* [A] the AVC tick is half a picture */
     } else {
-        /* [A] the HEVC block (sw/recording.md 2.1): chroma_format_idc and 0 / 1 = 8 / 10 bit, profile and level idc as
+        /* [A] the HEVC block (E6700073): chroma_format_idc and 0 / 1 = 8 / 10 bit, profile and level idc as
          * the standard has them (level 30 * L); a profile that does not fit the format is replaced by the format's */
         ImolaHevc *h = &c->hevc;
 
@@ -552,7 +552,7 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
         c->since_idr++;
     }
 
-    /* [I] the record is the 6400's access unit record moved by 0x10 (2.3 of sw/recording.md): PTS, DTS, ids, flags */
+    /* [I] the record is the 6400's access unit record moved by 0x10 (E6700073): PTS, DTS, ids, flags */
     dts = c->pts0 + (uint64_t)c->pic * c->pts_step - (c->reorder ? 2ULL * c->pts_step : 0);
     pts = c->pts0 + (uint64_t)(c->pic - pos + disp) * c->pts_step;
     stl_le_p(info + 0, head ? wp : 0);

@@ -83,7 +83,7 @@ EDITS2 = [
 # text ("Updates that affect the destination address", repeated in AMD UG585) [W]: the DMAC halts the thread,
 # completes the channel's outstanding reads and writes (as DMARMB + DMAWMB), discards the channel's residual
 # MFIFO data, and resumes.  dma330.ko over-reads one 128-byte burst per copied item and relies on this: kept,
-# the residue fills the 4096-byte MFIFO after 32 items and the channel locks up (W/lpcm.md Part 4).  The text
+# the residue fills the 4096-byte MFIFO after 32 items and the channel locks up (E6700073).  The text
 # names a changed destination byte lane as the trigger; the driver's items are contiguous, so applying it for
 # every DAR move is an inference [I].  Behind the same flag; the CP's controller keeps it off.
 MARK3 = "a6700 DMAMOV DAR"

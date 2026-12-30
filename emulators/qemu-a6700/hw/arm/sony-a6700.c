@@ -4124,7 +4124,7 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
 #define A6700_APSABIN_BYTES_PER_US 1000           /* [A] the time a job takes */
 
 /*
- * The AP's sound encoder program PR_LPCME (SA AUD DRV, W/lpcm.md).  The microcode is not executed: the
+ * The AP's sound encoder program PR_LPCME (SA AUD DRV, E6700073).  The microcode is not executed: the
  * unit's doorbell (+0x0C, written by the command server for every driver tick [O]) runs the program's
  * mailbox at command level.  [O] The parameter block ("shm", bus byte address in +0x110) holds the host
  * pointers at +0x00, the DSP pointers at +0x20, the command mailbox at +0x100 (valid, count, commands)
