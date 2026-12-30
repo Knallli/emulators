@@ -473,7 +473,9 @@ static void imola_command(A6700Imola *s, int ch)
     uint32_t reply;
 
     address_space_read(&address_space_memory, IMOLA_DRAM + buf, MEMTXATTRS_UNSPECIFIED, cmd, sizeof(cmd));
-    if (s->logged < 64) {
+    /* of the commands that come with every picture, the ones of each 60th */
+    if (s->logged < 64 && ((cmd[1] != IMOLA_CMD_AVAIL && cmd[1] != IMOLA_CMD_PIC && cmd[1] != 0x23) ||
+                           cmd[0xc] || !(lduw_le_p(cmd + 0xa) % 60))) {
         char hex[3 * 0x24 + 1];
 
         for (int i = 0; i < 0x24; i++) {
