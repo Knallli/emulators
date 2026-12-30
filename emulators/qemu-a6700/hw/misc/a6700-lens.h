@@ -18,7 +18,7 @@ uint16_t a6700_lens_aperture(void);
 /* The focus position the lens stands at. */
 uint16_t a6700_lens_focus(void);
 
-/* One V of the body: the lens sends its per-V frame. */
-void a6700_lens_vd(void);
+/* One V of the body: the lens sends its per-V frame; frame: this V starts a sensor frame (the scan's time unit). */
+void a6700_lens_vd(bool frame);
 
 #endif

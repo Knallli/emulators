@@ -31,7 +31,15 @@
 #define FOCUS_MIN         0x1300
 #define FOCUS_MAX         0x1900
 #define FOCUS_MID         0x1600
-#define FOCUS_STEP        0x30      /* [A] drive per V */
+#define FOCUS_STEP        0x30      /* [A] drive per V (moves to a position) */
+/*
+ * The scan of 0x1F moves SPEED x DEPTH / 2 per sensor frame [I]: the CP builds the lead-in of the scan with that
+ * product (0x9C293C), shifts the command for the lens lag with it (0x9B5E98) and accepts record spacings up to it
+ * plus one depth (0x9B0DCE), where SPEED is the code in bits 8..13 of the item's second word.  DEPTH 2 is the
+ * value of the CP's own depth in the traced commands (lead-in 6 = code 6 x 2 / 2); the lens data our model
+ * sends (item 0x08) are zero there [A].  The unit of time is the sensor frame, not the lens V [I, undecided].
+ */
+#define SCAN_DEPTH        2
 
 typedef struct A6700LensProto {
     uint8_t mask[16];           /* per-V request (item 0x0A) */
@@ -39,6 +47,7 @@ typedef struct A6700LensProto {
     uint16_t av, focus;
     uint16_t target[2];         /* of the running scan drive */
     uint8_t drive;              /* target being approached + 1; 0: at rest */
+    uint8_t speed;              /* speed code of the scan drive (0x1F, bits 8..13 of its second word) */
     uint8_t phase;              /* of the scan leg, in per-V block 0x43: 1 first V, 2 running, 3 last */
     uint8_t owed, owed_id;      /* replies due when the drive ends, and their item */
     uint8_t cmd_type, cmd_seq;  /* of the last command frame with a drive */
@@ -154,6 +163,7 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
 
             p->target[0] = tx[up ? 6 : 4] | tx[up ? 7 : 5] << 8;
             p->target[1] = tx[up ? 4 : 6] | tx[up ? 5 : 7] << 8;
+            p->speed = tx[3] & 0x3F;
             p->drive = 1;
             p->owed++;
             p->owed_id = id;
@@ -191,21 +201,28 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
 }
 
 /*
- * One V of a running drive.  [I] The first leg goes to the scan's start, the second is the scan: the
- * frames of the second are the ones the CP evaluates.
+ * One V of a running drive; frame: this V starts a sensor frame.  [I] The first leg goes to the scan's start,
+ * the second is the scan: the frames of the second are the ones the CP evaluates.  The scan moves one
+ * speed x SCAN_DEPTH / 2 per sensor frame, the legs to a position FOCUS_STEP per V.
  */
-static inline void a6700_lens_drive(A6700LensProto *p)
+static inline void a6700_lens_drive(A6700LensProto *p, bool frame)
 {
     uint16_t to;
-    int d, leg = p->drive;
+    int d, step = FOCUS_STEP, leg = p->drive;
 
     if (!leg) {
         p->phase = 0;
         return;
     }
     to = p->target[leg != 1];
+    if (leg == 2 && p->speed) {
+        step = p->speed * SCAN_DEPTH / 2;
+        if (!frame) {
+            step = 0;
+        }
+    }
     d = to - p->focus;
-    d = d > FOCUS_STEP ? FOCUS_STEP : d < -FOCUS_STEP ? -FOCUS_STEP : d;
+    d = d > step ? step : d < -step ? -step : d;
     p->focus += d;
     if (p->focus == to) {
         p->drive = leg == 1 ? 2 : 0;

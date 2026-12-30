@@ -112,11 +112,11 @@ uint16_t a6700_lens_aperture(void)
     return lens.proto.av ? lens.proto.av : AV_F2_8;
 }
 
-void a6700_lens_vd(void)
+void a6700_lens_vd(bool frame)
 {
     uint8_t item;
 
-    a6700_lens_drive(&lens.proto);
+    a6700_lens_drive(&lens.proto, frame);
     if (lens.comm && lens.qcount < LENS_QUEUE) {
         unsigned slot = (lens.qhead + lens.qcount) % LENS_QUEUE;
         int len = a6700_lens_scan_frame(&lens.proto, lens.q[slot]);

@@ -5819,6 +5819,7 @@ static bool cp_camv_field;
 #define CP_CAMV_FIELD_BIT       14          /* 0xB7F510(14) [O] */
 
 static void cp_cev_vsync(int64_t now, uint32_t period_ns);
+static bool cp_cev_frame_starts(void);
 
 static uint32_t cp_camv_gen_ns(const CpCamV *m, uint32_t gen)
 {
@@ -5928,7 +5929,7 @@ static void cp_camv_tick(void *opaque)
     cp_camv_update_lines(m);
     if (cp_lens_v && cp_vphs) {
         cp_vphs_set_status(cp_vphs, CP_LENS_V_INPUT, now);
-        a6700_lens_vd();
+        a6700_lens_vd(cp_cev_frame_starts());
     }
     cp_cev_vsync(now, m->last_period_ns);   /* cp-camcore-events: no-op unless on and the sensor streams */
     if (m->ticks <= 8 || m->ticks % 100 == 0) {
@@ -9284,6 +9285,19 @@ static bool cp_cev_streaming(void)
 {
     return cp_p2s && cp_p2s->sreg[0x19E] == 1 && cp_cev_regs[CEV_LINK] &&
            (cp_cev_regs[CEV_LINK]->r[0x6D0 >> 2] & 1) && cp_cev_regs[CEV_LINK]->r[CP_CEV_LANE_SET >> 2];
+}
+
+/*
+ * [I] This camera V starts a sensor frame (one per SVR + 1 V, the FOPD gate of cp_cev_fopd_frame, which counts
+ * after cp_cev_vsync has raised cp_cev->frames): the lens scan moves once per such frame.  Without a sensor
+ * stream or SVR every V counts.
+ */
+static bool cp_cev_frame_starts(void)
+{
+    if (!cp_cev || !cp_cev_streaming() || !cp_p2s || !cp_p2s->svalid[0x12]) {
+        return true;
+    }
+    return !(cp_cev->frames % ((cp_p2s->sreg[0x12] | cp_p2s->sreg[0x13] << 8) + 1));
 }
 
 static bool cp_cev_is_fopd(hwaddr port)
