@@ -9838,6 +9838,47 @@ static void cp_rc_yc4to8(const uint8_t *in, uint8_t *out, uint32_t pixels)
     }
 }
 
+/*
+ * [O] In movie mode the recording picture of the main pin is written by port +0x380 of 0xF4000000 and 0xF4100000
+ * (the two halves of 3840 x 2160 compressed YC, 2400-byte strips of 4800-byte lines), once per picture, into a ring
+ * of buffers.  The model does not draw 4K pictures nobody reads: it remembers the buffers (left half's address) and
+ * draws one when a reader asks for it.  [A] The reader then sees the scene as it is at that time.  Not in the
+ * checkpoint: the next picture names its buffer again.
+ */
+#define CP_REC_PORT     0xF4000380ULL
+#define CP_REC_LINE     4800u
+static uint32_t cp_rec_buf[8];
+static unsigned cp_rec_next;
+
+static void cp_rec_note(uint32_t addr)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(cp_rec_buf); i++) {
+        if (cp_rec_buf[i] == addr) {
+            return;
+        }
+    }
+    cp_rec_buf[cp_rec_next++ % ARRAY_SIZE(cp_rec_buf)] = addr;
+}
+
+/* Draws the recording picture a read port is about to take, if that is what its buffer holds. */
+static const char *cp_rec_render(const uint32_t *rd, uint32_t lines)
+{
+    uint32_t wr[0x30 / 4] = { 0 }, sc[0x30 / 4] = { 0 };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(cp_rec_buf); i++) {
+        if (rd[0x20 / 4] && cp_rec_buf[i] == rd[0x20 / 4]) {
+            wr[0x18 / 4] = rd[0x18 / 4];
+            wr[0x20 / 4] = rd[0x20 / 4];
+            wr[0x24 / 4] = CP_REC_LINE;
+            wr[0x2C / 4] = lines - 1;
+            sc[0] = 1;
+            sc[0x2C / 4] = (CP_REC_LINE / 5 * 4) << 16 | lines;
+            return cp_rc_link10(wr, sc, 0);
+        }
+    }
+    return NULL;
+}
+
 static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc, const uint32_t *kwk)
 {
     g_autofree uint8_t *src = NULL, *dst = NULL, *a = NULL, *b = NULL;
@@ -9880,6 +9921,12 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
     }
     src = g_malloc((size_t)in.lb * in.lines);
     dst = g_malloc((size_t)out.lb * out.lines);
+    if (plane && in.lb == CP_REC_LINE) {
+        why = cp_rec_render(rd, in.lines);
+        if (why) {
+            return why;
+        }
+    }
     why = cp_aic_lines_rw(&in, src, false);
     if (why) {
         return why;
@@ -10053,6 +10100,10 @@ static bool cp_rc_write(CpRegs *r, hwaddr word, uint32_t v)
     uint32_t off = abs & 0xFFF, *regs;
     unsigned n = 0;
 
+    if (abs == CP_REC_PORT && (v & 1)) {
+        cp_rec_note(r->r[(word >> 2) + 0x20 / 4]);      /* the generic store takes the word */
+        return false;
+    }
     while (n < ARRAY_SIZE(cp_rc_page) && cp_rc_page[n] != page) {
         n++;
     }
