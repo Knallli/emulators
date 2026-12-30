@@ -8460,12 +8460,12 @@ static unsigned cp_scene_pic_unit;      /* the unit that cp_scene_pic was built 
 #define CP_GAMMA_MOVIE      0xF3A3B000ULL
 #define CP_GAMMA_KNOTS      128
 /*
- * [A] The curve's input per unit of OPD level.  The OPD reads 4 times what the picture's curve takes: the firmware's
- * photo reference (0x2880 of 0xFFFF, 0.158) would otherwise land at 0.85 of the output, the standard curve's mid
- * grey 0.45 is at an input of 0.039; 0.039 / 0.158 = 0.25 (2 EV).  The stage between the two is [U]; ISO and shutter
- * come from the statistics and do not depend on it.
+ * The curve's input per unit of OPD level.  Movie unit 1.0: [I] the firmware's Log reference (0x380 of 0xFFFF) then
+ * comes out at 0.411, the middle grey of S-Log3.  Live unit [A] 0.25: the photo reference (0x2880, 0.158) would
+ * otherwise land at 0.85 of the output, while the standard curve's middle grey 0.45 is at an input of 0.039.  The
+ * stage between the two is [U]; ISO and shutter come from the statistics and do not depend on it.
  */
-#define CP_GAMMA_IN         0.25
+static const double cp_gamma_in[2] = { 0.25, 1.0 };
 
 typedef struct CpGamma {
     uint32_t word[CP_GAMMA_KNOTS + 14];     /* the registers as read: table, then +0xC0C..+0xC40 */
@@ -8619,7 +8619,7 @@ static void cp_scene_expose(unsigned still_v, hwaddr dgain)
         cp_scene_pic_unit = unit;
         for (unsigned v = 0; v < 256; v++) {
             cp_scene_lut[v] = MIN(v * f + 0.5, 255.0);
-            cp_scene_pic[v] = cp_gamma_level(unit, v * f / 255.0 * CP_GAMMA_IN);
+            cp_scene_pic[v] = cp_gamma_level(unit, v * f / 255.0 * cp_gamma_in[unit]);
         }
         cp_scene_exposed = true;
     }
@@ -8893,7 +8893,7 @@ static const char *cp_develop(hwaddr port, hwaddr first, unsigned pw, unsigned p
         for (unsigned i = 0; i < 1024; i++) {
             level[c][i] = cp_gamma[0].valid ?
                           cp_gamma_level(0, MAX((int)(i * 16) - 512, 0) * (double)a6700_wb_gain[c] /
-                                            (15871.0 * 1024) * CP_GAMMA_IN) : a6700_sensor_level(i * 16, c);
+                                            (15871.0 * 1024) * cp_gamma_in[0]) : a6700_sensor_level(i * 16, c);
         }
     }
     line = g_malloc(out.lb);
