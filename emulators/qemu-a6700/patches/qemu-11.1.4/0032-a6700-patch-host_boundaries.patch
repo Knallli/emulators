@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: a6700 <a6700@invalid>
+Date: Wed, 30 Dec 2026 00:00:00 +0000
+Subject: [PATCH] a6700: a stopped machine is served in the vCPU thread; the log file is block-buffered
+
+---
+ accel/tcg/tcg-accel-ops-rr.c    |  8 +++++++-
+ include/qemu/a6700-ckpt-hooks.h |  2 ++
+ include/qemu/log.h              |  4 ++++
+ system/cpus.c                   |  2 ++
+ util/log.c                      | 33 ++++++++++++++++++++++++++++++++-
+ 5 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index 928972938..ac713cfeb 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -403,6 +403,9 @@ static void rr_wait_io_event(void)
+                 if (icount_det_warp()) {
+                     break;
+                 }
++            } else if (a6700_ckpt_hooks.rr_parked && rr_all_vcpus_stopped() &&
++                       (a6700_ckpt_hooks.rr_parked() || !rr_all_vcpus_stopped())) {
++                continue;
+             }
+             qemu_cond_wait_bql(first_cpu->halt_cond);
+         }
+@@ -661,7 +664,10 @@ static void *rr_cpu_thread_fn(void *arg)
+ 
+     /* wait for initial kick-off after machine start */
+     while (cpu_is_stopped(first_cpu)) {
+-        qemu_cond_wait_bql(first_cpu->halt_cond);
++        /* a6700: the machine of a boot checkpoint is handed over before it has ever run here */
++        if (!(a6700_ckpt_hooks.rr_parked && rr_all_vcpus_stopped() && a6700_ckpt_hooks.rr_parked())) {
++            qemu_cond_wait_bql(first_cpu->halt_cond);
++        }
+ 
+         /* process any pending work */
+         CPU_FOREACH(cpu) {
+diff --git a/include/qemu/a6700-ckpt-hooks.h b/include/qemu/a6700-ckpt-hooks.h
+index 85872efd0..36ab9aa82 100644
+--- a/include/qemu/a6700-ckpt-hooks.h
++++ b/include/qemu/a6700-ckpt-hooks.h
+@@ -17,6 +17,8 @@ typedef struct A6700CkptHooks {
+     void (*mr_fini)(struct MemoryRegion *mr);
+     void (*as_init)(struct AddressSpace *as);
+     void (*timer_init)(struct QEMUTimer *ts);
++    /* round-robin thread, BQL held, all vCPUs stopped (a6700-tbfast.h): true when the hook has made them run again */
++    bool (*rr_parked)(void);
+     bool (*skip_section)(const char *idstr, void *opaque);  /* true: leave this section out of the device state */
+ } A6700CkptHooks;
+ 
+diff --git a/include/qemu/log.h b/include/qemu/log.h
+index 92956e5d0..82d6552ca 100644
+--- a/include/qemu/log.h
++++ b/include/qemu/log.h
+@@ -83,6 +83,10 @@ FILE *qemu_log_trylock_with_context(void) G_GNUC_WARN_UNUSED_RESULT;
+  */
+ void qemu_log_unlock(FILE *fd);
+ 
++/* a6700: write the log file in blocks; qemu_log_sync() writes what is left (at every stop of the VM) */
++void qemu_log_set_lazy(void);
++void qemu_log_sync(void);
++
+ /* Logging functions: */
+ 
+ /* log only if a bit is set on the current loglevel mask:
+diff --git a/system/cpus.c b/system/cpus.c
+index 04005ae55..14836dad9 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/log.h"
+ #include "monitor/monitor.h"
+ #include "qemu/coroutine-tls.h"
+ #include "qapi/error.h"
+@@ -311,6 +312,7 @@ static int do_vm_stop(RunState state, bool send_stop)
+         }
+     }
+ 
++    qemu_log_sync();                /* a6700: the block-buffered log file */
+     bdrv_drain_all();
+     /*
+      * Even if vm_state_notify() return failure,
+diff --git a/util/log.c b/util/log.c
+index 7cffbc1bf..a30211569 100644
+--- a/util/log.c
++++ b/util/log.c
+@@ -85,6 +85,31 @@ static void qemu_log_thread_cleanup(Notifier *n, void *unused)
+     }
+ }
+ 
++static bool qemu_log_lazy;
++
++/* a6700: what qemu_log_unlock() left in the buffer */
++void qemu_log_sync(void)
++{
++    FILE *logfile = qatomic_read(&global_file);
++
++    if (logfile && logfile != stderr) {
++        fflush(logfile);
++    }
++}
++
++static void qemu_log_abort(int sig)
++{
++    signal(sig, SIG_DFL);
++    qemu_log_sync();
++    raise(sig);
++}
++
++void qemu_log_set_lazy(void)
++{
++    qemu_log_lazy = true;
++    signal(SIGABRT, qemu_log_abort);
++}
++
+ /* Lock/unlock output. */
+ 
+ static FILE *qemu_log_trylock_with_err(Error **errp)
+@@ -162,7 +187,13 @@ void qemu_log_unlock(FILE *logfile)
+     assert(log_depth);
+     log_depth--;
+     if (logfile) {
+-        fflush(logfile);
++        /*
++         * a6700: with qemu_log_lazy a log file is written in blocks, not once per line; it reaches the disk at the
++         * latest at the next stop of the VM (qemu_log_sync() in do_vm_stop()), at exit and in an abort.
++         */
++        if (logfile == stderr || !qemu_log_lazy) {
++            fflush(logfile);
++        }
+         qemu_funlockfile(logfile);
+         if (!log_per_thread) {
+             rcu_read_unlock();

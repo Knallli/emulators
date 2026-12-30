@@ -165,6 +165,7 @@ typedef struct Spi0Frame {
 } Spi0Frame;
 
 static bool spi0_bapply;
+static A6700Spi0State *spi0_self;           /* the process's one endpoint */
 static int64_t spi0_boundary;
 static uint32_t spi0_pending;
 static GQueue spi0_inq = G_QUEUE_INIT;
@@ -1932,6 +1933,18 @@ char *a6700_spi0_mem_json(DeviceState *dev)
                            master ? g_queue_get_length(&spi0_mrq) : 0, spi0_mem_rev_rd);
 }
 
+void a6700_spi0_mem_counts(uint64_t v[6], uint64_t *rev_pending, int32_t *prsnt)
+{
+    v[0] = spi0_mem_wr_tx;
+    v[1] = spi0_mem_wr_rx;
+    v[2] = spi0_mem_rd;
+    v[3] = spi0_mem_rev_wr_tx;
+    v[4] = spi0_mem_rev_wr_rx;
+    v[5] = spi0_mem_rev_rd;
+    *rev_pending = spi0_self && spi0_self->role == A6700_SPI0_ROLE_MASTER ? g_queue_get_length(&spi0_mrq) : 0;
+    *prsnt = spi0_self ? spi0_self->local_prsnt : 0;
+}
+
 /* ------------------------------------------------------------------ device */
 
 static void spi0_line_in(void *opaque, int n, int level)
@@ -2025,6 +2038,8 @@ static void spi0_reset(DeviceState *dev)
 static void spi0_realize(DeviceState *dev, Error **errp)
 {
     A6700Spi0State *s = A6700_SPI0(dev);
+
+    spi0_self = s;
 
     if (s->role != A6700_SPI0_ROLE_MASTER && s->role != A6700_SPI0_ROLE_SLAVE) {
         error_setg(errp, "a6700-spi0: role must be 1 (master) or 2 (slave)");

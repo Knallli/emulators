@@ -16,6 +16,7 @@
  *   A        "R ok"       the `spi0-apply` property setter with true (what QMP qom-set does)
  *   Q <ns>   "R ok"       the `timebase-quantum-ns` property setter (what QMP qom-set does)
  *   C        "R ok"       qmp_cont(), the function behind QMP `cont`
+ *   F <path> <index>, B <numbers>, L   the boundaries without this channel (a6700-tbfast.h)
  *
  * A failed request answers "E <message>".  After every stop of a running VM (the transition at which QEMU sends
  * the QMP STOP event) the machine writes "P <epoch> <run state>;sio=<tx>/<rx>" (its SIO XFER frame counts) from a bottom half on the iohandler context,
@@ -30,7 +31,7 @@
  * snapshot layout are unchanged, and a run that never sets the property is the QMP path byte for byte.
  * Equality of the two paths is checked by runs (identical summary and logs), not claimed by this comment.
  *
- * Fail-closed: a malformed line, a request line over 255 bytes, EOF or a failed send closes the channel with
+ * Fail-closed: a malformed line, a request line over 1023 bytes, EOF or a failed send closes the channel with
  * one log line; the machine stays where it is and QMP keeps working.  Nothing is printed while it works.
  */
 #ifndef A6700_TBCTL_H
@@ -47,7 +48,7 @@
 #include "system/runstate.h"
 
 #define A6700_TBCTL_VERSION   1
-#define A6700_TBCTL_LINE_MAX  256
+#define A6700_TBCTL_LINE_MAX  1024
 
 typedef struct A6700TbCtl {
     int fd;
@@ -106,6 +107,10 @@ static void a6700_tbctl_reply_err(Error *err)
     error_free(err);
 }
 
+static const char *a6700_fast_enter(Object *machine, const char *spec);
+static const char *a6700_fast_batch(const char *spec);
+static void a6700_fast_leave(void);
+
 static void a6700_tbctl_request(const char *req)
 {
     Object *m = a6700_tbctl.machine;
@@ -141,6 +146,24 @@ static void a6700_tbctl_request(const char *req)
         } else if (object_property_set_uint(m, "timebase-quantum-ns", ns, &err)) {
             out = g_strdup("R ok\n");
         }
+    } else if (req[0] == 'F' && req[1] == ' ') {
+        const char *why = a6700_fast_enter(m, req + 2);
+
+        if (why) {
+            error_setg(&err, "timebase-ctl: %s", why);
+        } else {
+            out = g_strdup("R ok\n");
+        }
+    } else if (!strcmp(req, "L")) {
+        a6700_fast_leave();
+        out = g_strdup("R ok\n");
+    } else if (req[0] == 'B' && req[1] == ' ') {
+        const char *why = a6700_fast_batch(req + 2);
+
+        if (!why) {
+            return;                         /* the conductor answers when the batch is over */
+        }
+        error_setg(&err, "timebase-ctl: %s", why);
     } else if (!strcmp(req, "C")) {
         qmp_cont(&err);
         if (!err) {
@@ -298,8 +321,15 @@ static void pfx##_ctl_set_spec(Object *obj, const char *value, Error **errp)    
 {                                                                                        \
     a6700_tbctl_open(obj, value, errp);                                                  \
 }                                                                                        \
+static bool pfx##_ctl_get_fast(Object *obj, Error **errp)                                \
+{                                                                                        \
+    return true;                                                                         \
+}                                                                                        \
 static void pfx##_ctl_class_props(ObjectClass *oc)                                       \
 {                                                                                        \
+    object_class_property_add_bool(oc, "timebase-fast", pfx##_ctl_get_fast, NULL);        \
+    object_class_property_set_description(oc, "timebase-fast",                           \
+        "[harness] read-only: the control channel takes F, B and L (a6700-tbfast.h)");    \
     object_class_property_add_str(oc, "timebase-ctl", pfx##_ctl_get_spec,               \
                                   pfx##_ctl_set_spec);                                   \
     object_class_property_set_description(oc, "timebase-ctl",                            \

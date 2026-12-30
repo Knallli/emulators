@@ -29,4 +29,5 @@
 0029-a6700-patch-ckpt_hooks.patch
 0030-a6700-patch-host_speed.patch
 0031-a6700-patch-sd_uhs.patch
-0032-a6700-build-integration.patch
+0032-a6700-patch-host_boundaries.patch
+0033-a6700-build-integration.patch

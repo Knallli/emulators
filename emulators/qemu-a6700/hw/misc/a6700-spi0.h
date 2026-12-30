@@ -72,6 +72,8 @@ void a6700_spi0_send_scu(DeviceState *dev, uint32_t offset, uint32_t value);
 void a6700_spi0_redrive(DeviceState *dev);
 /* Frames that crossed the link in this process (sent, received), for the lockstep drift guard. */
 void a6700_spi0_frame_counts(uint64_t *tx, uint64_t *rx);
+/* wr_tx, wr_rx, rd, rev_wr_tx, rev_wr_rx, rev_rd of a6700_spi0_mem_json(), its rev_pending, and the PRSNT level */
+void a6700_spi0_mem_counts(uint64_t v[6], uint64_t *rev_pending, int32_t *prsnt);
 
 /*
  * spi0-boundary-apply (plan P.1, file scope).  Set before the device is realized; the machine turns it

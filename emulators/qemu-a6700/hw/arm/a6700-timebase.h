@@ -42,6 +42,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
@@ -65,6 +66,7 @@ typedef struct A6700Timebase {
 
 #include "a6700-tbbarrier.h"   /* P-003b opt-in direct epoch barrier (run-time switch, off) */
 #include "a6700-tbctl.h"       /* power-on boundary control channel (run-time switch, off unless set) */
+#include "a6700-tbfast.h"      /* boundaries without the main loops and the launcher (run-time switch) */
 
 /* E9413: a lockstep snapshot is valid only with the clock exactly at the last boundary. */
 static int a6700_timebase_pre_save(void *opaque)
@@ -167,10 +169,26 @@ static inline bool a6700_timebase_cut(int64_t ns)
     return true;
 }
 
+/* Stops the VM at this instant: by the slot protocol (a6700-tbfast.h), else by a vmstop request to the main loop. */
+static void a6700_timebase_stop(void)
+{
+    CPUState *cpu;
+
+    if (a6700_fast.running) {
+        a6700_fast.stop_pending = true;
+    } else {
+        qemu_system_vmstop_request_prepare();
+        qemu_system_vmstop_request(RUN_STATE_PAUSED);
+    }
+    CPU_FOREACH(cpu) {
+        cpu->stop = true;
+        qemu_cpu_kick(cpu);
+    }
+}
+
 static void a6700_timebase_fire(void *opaque)
 {
     A6700Timebase *tb = opaque;
-    CPUState *cpu;
 
     if (a6700_timebase_cut_ns) {
         /* plan U.1.2: the SIO cut (not a boundary): the timer is re-armed at the boundary, the stop is plain */
@@ -178,12 +196,7 @@ static void a6700_timebase_fire(void *opaque)
         timer_mod(tb->timer, tb->next_ns);
         a6700_spi0_note_cut();
         a6700_timebase_boundary_pending = false;
-        qemu_system_vmstop_request_prepare();
-        qemu_system_vmstop_request(RUN_STATE_PAUSED);
-        CPU_FOREACH(cpu) {
-            cpu->stop = true;
-            qemu_cpu_kick(cpu);
-        }
+        a6700_timebase_stop();
         return;
     }
     a6700_spi0_note_boundary(tb->next_ns);   /* plan P.1: the nominal boundary ns, not the stop overshoot */
@@ -197,13 +210,8 @@ static void a6700_timebase_fire(void *opaque)
      * (M1 run m1-v1: 0.5..400 us overshoot, nonzero AP/CP skew).  Also mark every
      * vCPU stopped now (BQL held), so cpu_can_run() is false when it re-enters.
      */
-    a6700_timebase_boundary_pending = true;
-    qemu_system_vmstop_request_prepare();
-    qemu_system_vmstop_request(RUN_STATE_PAUSED);
-    CPU_FOREACH(cpu) {
-        cpu->stop = true;
-        qemu_cpu_kick(cpu);
-    }
+    a6700_timebase_boundary_pending = !a6700_fast.running;
+    a6700_timebase_stop();
 }
 
 /* Set by a6700_timebase_start() (also when quantum_ns is 0): the setter below checks it. */
@@ -218,6 +226,8 @@ static inline void a6700_timebase_start(A6700Timebase *tb, const char *who)
     if (!tb->quantum_ns) {
         return;
     }
+    qemu_log_set_lazy();            /* one write per line was 7 % of the AP at boot */
+    setvbuf(stderr, NULL, _IOLBF, 4096);    /* models print a line in up to six pieces, each was a write() */
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     tb->next_ns = (now / (int64_t)tb->quantum_ns + 1) * (int64_t)tb->quantum_ns;
     a6700_bar.tb = tb;

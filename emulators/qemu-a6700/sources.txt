@@ -3,6 +3,7 @@ hw/arm/sony-a6700-cp.c hw/arm/sony-a6700-cp.c
 hw/arm/a6700-timebase.h hw/arm/a6700-timebase.h
 hw/arm/a6700-tbbarrier.h hw/arm/a6700-tbbarrier.h
 hw/arm/a6700-tbctl.h hw/arm/a6700-tbctl.h
+hw/arm/a6700-tbfast.h hw/arm/a6700-tbfast.h
 hw/arm/a6700-runctl.h hw/arm/a6700-runctl.h
 hw/arm/a6700-uart-tap.h hw/arm/a6700-uart-tap.h
 hw/arm/a6700-bcm-bt.h hw/arm/a6700-bcm-bt.h

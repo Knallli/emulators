@@ -3815,6 +3815,12 @@ static void dw_line_update(void)
  */
 static bool dw_supply_on, dw_supply_cut;    /* file scope, layout-neutral */
 
+static bool dw_supply_is_cut(void)
+{
+    return dw_supply_cut;
+}
+
+
 static void dw_supply_update(void)
 {
     bool now = !(st_get(0x33018, 4) & BIT(8)) && (st_get(0x33218, 4) & BIT(8)) && (st_get(0x33418, 4) & BIT(8));
@@ -6504,6 +6510,7 @@ static void sony_a6700_darwin_init(MachineState *machine)
                  dw_board_power_on ? "on" : "off", ms->link ? ms->link : "",
                  ms->adc ? ms->adc : "", ms->pins ? ms->pins : "");
     a6700_timebase_start(&ms->tb, "sony-a6700-darwin");
+    a6700_fast_supply_cut = dw_supply_is_cut;
 }
 
 #define DW_STR_PROP(field)                                                              \
