@@ -9412,20 +9412,23 @@ static void cp_cev_set(CpRegs *r, hwaddr word, hwaddr enable, uint32_t bit)
 
 /*
  * The result registers of unit 0 (part of cp-fopd-events), 0xF3581000..0xF358139C, which the CP reads at each detection
- * end (0x7874CA) [O addresses and masks].  [I] from the test values of 0x84D04E and the scaling of 0x9D0D8A: 'v' a
- * focus value (25 bits), 'c' a pixel count (14 bits), 's' a sum (24 bits); '.' is not read.  [U] which window and filter
- * each register is: all windows get the same numbers.  [A] the focus value is the gradient of the scene's colour bars,
- * reduced by 1 / (1 + (d / CP_FOPD_DEPTH)^2) for d = |lens position - scene distance|; the picture is not blurred.
- * [I] register 104 is window 0's second series (the CP's peak test wants it to fall on both sides like the first);
- * it gets the same value.  The other windows' second registers stay constant.
+ * end (0x7874CA) [O addresses and masks].  The kind of each register follows its mask in the reader [O]: 'v' a 25..28 bit
+ * value, 'c' a 14 bit field, 'b' an 8 bit field, 'e' a 12 bit field, 's' a 24 bit sum, '.' is not read.  'z' registers are
+ * those the CP adds up over the areas into the AF sum rings (fields +0x2C, +0x30, +0x54 of areas 0..5, 0x9CACC8); in a
+ * real scan these rings stay at zero [O real RAM dump, shape only], so they read 0 [I].  The finder's twelve bit
+ * register (0x1398, area-0 level) peaks at its limit in the real scan [O]; here every non-zero register follows one curve:
+ * a peak at the scene's distance over a floor, 1 / (1 + (d / CP_FOPD_DEPTH)^2) for d = |lens position - scene
+ * distance| [A].  Peak sizes are of the order the real rings show (hundreds to thousands) [A], not the former 10^5.
+ * 's' stays the scene's mean luma times 0x1000 (a luma sum, no focus).  The picture is not blurred.
  */
 #define CP_FOPD_RESULT      0xF3581000ULL
 #define CP_FOPD_PIXELS      0x1000
-#define CP_FOPD_DEPTH       256.0
+#define CP_FOPD_DEPTH       32.0    /* [A] lens codes: 16 of the CP's depth units (D = 2 codes) */
+#define CP_FOPD_FLOOR       0.05    /* [A] share of the peak left far from the scene */
 static const char cp_fopd_kind[] =
-    "vvcvvcvcssvcvcssvcvcssvcvcsscvvcvvcvcsscvvcvvcvcsscvvcvvcvcssvcvcssvcvcssvcvcssc"
-    "vvcvvcvcsscvvcvvcvcsscvvvvvcvcssvcvcssvcvcssvcvcsscvvcvvcvcsscvvcvvcvcsscvvcvvcv"
-    "csscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscvvcvcsscv.cc";
+    "vvcbzcvczsvcvcsszcvcssvcvcssvzvcvvcvcssvvvcvvcvcssvvvcvvcvcssvcvcssvcvcsszzvcssv"
+    "vvcvvcvcssvvvcvvzvcssvvvcvvcvcssvcvcsszcvczsvcvcssvzvczvcvcssvvvcvvcvcssvzvcvvcv"
+    "cssvvvzzcssvvvcvcssvvvczcssvvvcvczzvvvcvcssvvvcvczsvvvcvcsscvvcvcsscv.ee";
 static uint32_t cp_lens_scene = 0x1700;     /* cp-lens-scene: the scene's distance as a lens focus position [A] */
 
 static uint8_t cp_scene_luma(unsigned px, unsigned py, unsigned w, unsigned h);
@@ -9434,7 +9437,7 @@ static void cp_fopd_result(void)
 {
     uint32_t grad = 0, mean = 0;    /* of one picture line above the moving square, at the current exposure */
     double d = ((double)a6700_lens_focus() - cp_lens_scene) / CP_FOPD_DEPTH;
-    uint32_t v;
+    double shape = CP_FOPD_FLOOR + (1.0 - CP_FOPD_FLOOR) / (1.0 + d * d);
     int was = cp_scene_luma(0, 100, 640, 424);
 
     for (unsigned x = 1; x < 640; x++) {
@@ -9445,14 +9448,14 @@ static void cp_fopd_result(void)
         was = y;
     }
     mean /= 639;
-    v = grad * (CP_FOPD_PIXELS / 4) / (1.0 + d * d);
     for (unsigned i = 0; i < sizeof(cp_fopd_kind) - 1; i++) {
         char k = cp_fopd_kind[i];
+        /* [A] peak sizes: 'v' 32 x the picture's gradient, 'c' 1500, 'b' 200, 'e' 0xFFF */
+        uint32_t val = k == 'v' ? grad * 32 * shape : k == 'c' ? 1500 * shape : k == 'b' ? 200 * shape :
+                       k == 'e' ? 0xFFF * shape : k == 's' ? mean * CP_FOPD_PIXELS : 0;
 
         if (k != '.') {
-            address_space_stl_le(&address_space_memory, CP_FOPD_RESULT + 4 * i,
-                                 k == 'v' ? v : k == 'c' ? CP_FOPD_PIXELS : mean * CP_FOPD_PIXELS,
-                                 MEMTXATTRS_UNSPECIFIED, NULL);
+            address_space_stl_le(&address_space_memory, CP_FOPD_RESULT + 4 * i, val, MEMTXATTRS_UNSPECIFIED, NULL);
         }
     }
 }
