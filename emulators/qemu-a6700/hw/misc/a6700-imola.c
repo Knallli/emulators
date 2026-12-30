@@ -400,6 +400,12 @@ static bool imola_cp_line(uint32_t addr, uint32_t line_off, uint8_t *line, uint3
             return false;
         }
     }
+    static bool told;
+    if (!told) {
+        told = true;
+        info_report("a6700-imola: picture %#x is loaded from the CP's side, first line %s", addr,
+                    buffer_is_zero(line, n) ? "empty" : "drawn");
+    }
     return true;
 }
 
@@ -737,9 +743,13 @@ static const MemoryRegionOps imola_mbox_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-void a6700_imola_create(MemoryRegion *sysmem, qemu_irq irq, DeviceState *link)
+void a6700_imola_set_link(DeviceState *link)
 {
     imola_link = link;
+}
+
+void a6700_imola_create(MemoryRegion *sysmem, qemu_irq irq)
+{
     A6700Imola *s = g_new0(A6700Imola, 1);
 
     s->irq = irq;

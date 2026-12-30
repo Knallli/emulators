@@ -24946,7 +24946,7 @@ static void sony_a6700_init(MachineState *machine)
      */
     create_unimplemented_device("a6700-f2", 0xF2000000, 0x04000000);
     if (ms->imola) {
-        a6700_imola_create(sysmem, qdev_get_gpio_in(gic, 41 - 32), a6700_spi0_dev);
+        a6700_imola_create(sysmem, qdev_get_gpio_in(gic, 41 - 32));
     }
     if (ms->sysv_clock) {
         uint64_t tick_ns = ms->sysv_tick_ns;
@@ -25682,6 +25682,7 @@ static void sony_a6700_init(MachineState *machine)
         a6700_spi0_set_prsnt(ms->pcie_prsnt_net);                 /* plan Q.1 */
         a6700_spi0_set_mem_link(ms->pcie_mem_link);               /* plan Q.3: HELLO version 3 */
         a6700_create_spi0(ms, gic);
+        a6700_imola_set_link(a6700_spi0_dev);
     } else if ((ms->spi0_req && *ms->spi0_req) || (ms->spi0_ack && *ms->spi0_ack)) {
         error_report("spi0-req/spi0-ack need spi0-link");
         exit(1);
