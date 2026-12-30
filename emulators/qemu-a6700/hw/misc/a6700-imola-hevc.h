@@ -1,24 +1,27 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * H.265 writer for the ILCE-6700 video encoder model (a6700-imola.c): VPS, SPS, PPS, an IDR slice and a P slice of one
- * constant grey picture, in the size, chroma format, bit depth, profile, tier, level and frame rate the firmware's
- * start parameters give.  [A] stand-in for the encoder: the picture the camera feeds the encoder is unknown, so no
- * pixel is read.  The coded picture is the size rounded up to whole 64x64 CTUs (every CTU lies inside, so no forced
- * split), the conformance window crops it back.  IDR: one 64x64 intra CU per CTU, DC, no residual (the first CTU has no
- * neighbour, so DC = mid level, and all others copy it); P: one 64x64 skip CU per CTU, merge candidate 0 (zero vector,
- * the previous picture).  One slice, one reference picture, no B pictures, no SAO, deblocking off.  CABAC with
- * constant decisions, so a picture is a few hundred bytes.  Every NAL is written with a 4-byte big-endian length in front
- * [A] (as the AVC writer).  The bit writer and the NAL framing are the AVC header's.  Header-only so that
- * tests/test_a6700_imola_avc.py can compile it with the host C compiler.
+ * H.265 writer for the ILCE-6700 video encoder model (a6700-imola.c): VPS, SPS, PPS, IDR and P slices of a coarse
+ * picture of one flat colour per 32x32 block, in the size, chroma format, bit depth, profile, tier, level and frame rate the firmware's
+ * start parameters give.  [A] stand-in for the encoder.  The coded picture is the size rounded up to whole 64x64 CTUs
+ * (every CTU lies inside, so no forced split), the conformance window crops it back.  IDR: four 32x32 intra CUs per CTU,
+ * DC prediction and at most a DC coefficient per transform block.  P: a CTU whose blocks did not change is one skip CU
+ * (merge candidate 0: zero vector, the previous picture), else its changed blocks are intra CUs and the others skip.  One
+ * slice, one reference picture, no B slices, no SAO, deblocking off.  Every NAL is written with a 4-byte big-endian
+ * length in front [A] (as the AVC writer).  The bit writer and the NAL framing are the AVC header's.  Header-only so
+ * that tests/test_a6700_imola_avc.py can compile it with the host C compiler.
  */
 #ifndef A6700_IMOLA_HEVC_H
 #define A6700_IMOLA_HEVC_H
 
+#include <stdlib.h>   /* abs */
 #include "a6700-imola-avc.h"
 
 #define IMOLA_HEVC_MAX_SIDE 8192u
 #define IMOLA_HEVC_HEADERS_MAX 256u     /* VPS + SPS + PPS */
 #define IMOLA_HEVC_CTB 64u
+#define IMOLA_HEVC_BLOCK 32u            /* the side of one coded block */
+#define IMOLA_HEVC_GRID 256u            /* blocks per row and per column of the largest picture */
+#define IMOLA_HEVC_QP 28                /* a DC level is at most 2 steps of 8 bit */
 
 typedef struct ImolaHevc {
     uint32_t width, height;             /* displayed size */
@@ -27,6 +30,18 @@ typedef struct ImolaHevc {
     uint8_t chroma;                     /* chroma_format_idc, 1 or 2 */
     uint8_t depth;                      /* bits per sample, 8 or 10 */
 } ImolaHevc;
+
+/*
+ * Colours per block, at [row * IMOLA_HEVC_GRID + column], in the stream's bit depth.  The writer's caller gives the
+ * source; the writer keeps what a decoder has (two chroma transform blocks per block in 4:2:2, one in 4:2:0).
+ */
+typedef struct ImolaHevcSrc {
+    uint16_t y[IMOLA_HEVC_GRID * IMOLA_HEVC_GRID], c[2][IMOLA_HEVC_GRID * IMOLA_HEVC_GRID];
+} ImolaHevcSrc;
+
+typedef struct ImolaHevcRec {
+    uint16_t y[IMOLA_HEVC_GRID * IMOLA_HEVC_GRID], c[2][2 * IMOLA_HEVC_GRID * IMOLA_HEVC_GRID];
+} ImolaHevcRec;
 
 static inline unsigned imola_hevc_ctbs_w(const ImolaHevc *h)
 {
@@ -152,8 +167,8 @@ static inline size_t imola_hevc_headers(const ImolaHevc *h, uint8_t *dst, size_t
     imola_bw_ue(&w, 3);                         /* maximum CB 64 */
     imola_bw_ue(&w, 0);                         /* TB 4 .. 32 */
     imola_bw_ue(&w, 3);
-    imola_bw_ue(&w, 1);                         /* transform hierarchy depth inter, intra */
-    imola_bw_ue(&w, 1);
+    imola_bw_ue(&w, 0);                         /* transform hierarchy depth inter, intra: one TU per 32x32 CU */
+    imola_bw_ue(&w, 0);
     imola_bw_bits(&w, 0, 3);                    /* no scaling list, AMP, SAO */
     imola_bw_bits(&w, 0, 1);                    /* no PCM */
     imola_bw_ue(&w, 1);                         /* one short-term reference picture set: */
@@ -187,7 +202,7 @@ static inline size_t imola_hevc_headers(const ImolaHevc *h, uint8_t *dst, size_t
                                                  * CABAC init flag */
     imola_bw_ue(&w, 0);                         /* default reference counts */
     imola_bw_ue(&w, 0);
-    imola_bw_se(&w, 0);                         /* init_qp 26 */
+    imola_bw_se(&w, IMOLA_HEVC_QP - 26);        /* init_qp */
     imola_bw_bits(&w, 0, 3);                    /* no constrained intra, transform skip, CU QP delta */
     imola_bw_se(&w, 0);
     imola_bw_se(&w, 0);
@@ -213,7 +228,7 @@ typedef struct ImolaCabac {
     uint32_t low, range;
     unsigned outstanding;
     bool first;
-    uint8_t ctx[10];                    /* (pStateIdx << 1) | valMps */
+    uint8_t ctx[20];                    /* (pStateIdx << 1) | valMps */
 } ImolaCabac;
 
 static const uint8_t imola_cabac_lps[64][4] = {
@@ -243,10 +258,14 @@ static const uint8_t imola_cabac_next_lps[64] = {
 
 /* The contexts the writer uses, and their initValue for I and P slices (Tables 9-5 .. 9-37 of the standard). */
 enum { IMOLA_CX_SPLIT = 0, IMOLA_CX_SKIP = 3, IMOLA_CX_PREV_INTRA = 6, IMOLA_CX_CHROMA_PRED = 7,
-       IMOLA_CX_CBF_CHROMA = 8, IMOLA_CX_CBF_LUMA = 9 };
-static const uint8_t imola_cabac_init[2][10] = {
-    { 139, 141, 157, 197, 185, 201, 184, 63, 94, 111 },     /* I (the skip flag is not used) */
-    { 107, 139, 126, 197, 185, 201, 154, 152, 149, 153 },   /* P */
+       IMOLA_CX_CBF_CHROMA = 8, IMOLA_CX_CBF_LUMA = 9 /* depth > 0, depth 0 */, IMOLA_CX_PRED_MODE = 11,
+       IMOLA_CX_LAST = 12 /* x luma, y luma, x chroma, y chroma */, IMOLA_CX_GT1 = 16 /* luma, chroma */,
+       IMOLA_CX_GT2 = 18 /* luma, chroma */ };
+static const uint8_t imola_cabac_init[2][20] = {
+    { 139, 141, 157, 197, 185, 201, 184, 63, 94, 111, 141, 149,
+      111, 111, 108, 108, 92, 179, 138, 152 },                 /* I (no skip flag, no pred mode) */
+    { 107, 139, 126, 197, 185, 201, 154, 152, 149, 153, 111, 149,
+      110, 110, 108, 108, 196, 194, 107, 107 },                /* P */
 };
 
 static inline void imola_cabac_put(ImolaCabac *c, unsigned b)
@@ -352,20 +371,143 @@ static inline void imola_cabac_end(ImolaCabac *c, bool last)
 /* The buffer size imola_hevc_slice needs (the rbsp waits in the second half). */
 static inline size_t imola_hevc_slice_max(const ImolaHevc *h)
 {
-    return ((size_t)imola_hevc_ctbs_w(h) * imola_hevc_ctbs_h(h) * 2 + 256) * 2;
+    return ((size_t)imola_hevc_ctbs_w(h) * imola_hevc_ctbs_h(h) * 64 + 256) * 2;
+}
+
+/* The flat residual a decoder gets from one DC level in a 2^log2 transform block (8.6.3, 8.6.4). */
+static inline int imola_hevc_dc_res(int level, unsigned log2, unsigned depth)
+{
+    static const int scale[6] = { 40, 45, 51, 57, 64, 72 };
+    unsigned qp = IMOLA_HEVC_QP + 6 * (depth - 8), bd = depth + log2 - 5;
+    int64_t d = ((int64_t)level * scale[qp % 6] * 16 * (1 << (qp / 6)) + (1 << (bd - 1))) >> bd;
+    int e;
+
+    d = d < -32768 ? -32768 : d > 32767 ? 32767 : d;
+    e = (int)((64 * d + 64) >> 7);
+    return (64 * e + (1 << (19 - depth))) >> (20 - depth);
+}
+
+static inline int imola_hevc_level(int diff, unsigned log2, unsigned depth)
+{
+    int64_t per = imola_hevc_dc_res(256, log2, depth);          /* the residual of 256 levels */
+    int64_t v = (int64_t)diff * 256;
+
+    return (int)((v < 0 ? v - per / 2 : v + per / 2) / per);
+}
+
+/* residual_coding of a block whose only coefficient is the DC one (not 0). */
+static inline void imola_hevc_residual(ImolaCabac *c, int level, bool chroma)
+{
+    unsigned a = level < 0 ? -level : level;
+
+    imola_cabac_bin(c, IMOLA_CX_LAST + 2 * chroma, 0);          /* last position x = 0, y = 0 */
+    imola_cabac_bin(c, IMOLA_CX_LAST + 1 + 2 * chroma, 0);
+    imola_cabac_bin(c, IMOLA_CX_GT1 + chroma, a > 1);
+    if (a > 1) {
+        imola_cabac_bin(c, IMOLA_CX_GT2 + chroma, a > 2);
+    }
+    imola_cabac_bypass(c, level < 0);
+    if (a >= 3) {                                               /* coeff_abs_level_remaining, Rice parameter 0 */
+        unsigned v = a - 3, k = 1;
+
+        for (unsigned i = 0; i < 4 && i < v; i++) {
+            imola_cabac_bypass(c, 1);
+        }
+        if (v < 4) {
+            imola_cabac_bypass(c, 0);
+            return;
+        }
+        for (v -= 4; v >= 1u << k; k++) {                       /* Exp-Golomb of order 1 */
+            imola_cabac_bypass(c, 1);
+            v -= 1u << k;
+        }
+        imola_cabac_bypass(c, 0);
+        while (k--) {
+            imola_cabac_bypass(c, (v >> k) & 1);
+        }
+    }
+}
+
+/* DC prediction from flat neighbours (-1: not there). */
+static inline int imola_hevc_pred(int top, int left, unsigned depth)
+{
+    return top < 0 && left < 0 ? 1 << (depth - 1) : top < 0 ? left : left < 0 ? top : (top + left + 1) / 2;
+}
+
+/* The level that brings pred closest to want; *rec is what a decoder then has. */
+static inline int imola_hevc_code(int want, int pred, unsigned log2, unsigned depth, uint16_t *rec)
+{
+    int level = imola_hevc_level(want - pred, log2, depth);
+    int v = pred + imola_hevc_dc_res(level, log2, depth), max = (1 << depth) - 1;
+
+    *rec = v < 0 ? 0 : v > max ? max : v;
+    return level;
+}
+
+/* One 32x32 intra CU after its split, skip and pred mode flags. */
+static inline void imola_hevc_intra(ImolaCabac *c, const ImolaHevc *h, const ImolaHevcSrc *src, ImolaHevcRec *rec,
+                                    unsigned x, unsigned y)
+{
+    size_t at = (size_t)y * IMOLA_HEVC_GRID + x;
+    unsigned nc = h->chroma == 2 ? 2 : 1;       /* chroma transform blocks per component, stacked */
+    int ly, lc[2][2];
+
+    ly = imola_hevc_code(src->y[at], imola_hevc_pred(y ? rec->y[at - IMOLA_HEVC_GRID] : -1, x ? rec->y[at - 1] : -1,
+                                                     h->depth), 5, h->depth, &rec->y[at]);
+    for (unsigned k = 0; k < 2; k++) {
+        for (unsigned i = 0; i < nc; i++) {
+            uint16_t *r = rec->c[k];
+            int top = i ? r[2 * at] : y ? r[2 * (at - IMOLA_HEVC_GRID) + nc - 1] : -1;
+            int left = x ? r[2 * (at - 1) + i] : -1;
+
+            lc[k][i] = imola_hevc_code(src->c[k][at], imola_hevc_pred(top, left, h->depth), 4, h->depth, &r[2 * at + i]);
+        }
+    }
+    imola_cabac_bin(c, IMOLA_CX_PREV_INTRA, 1);
+    imola_cabac_bypass(c, 1);                   /* mpm_idx 1 = DC, as every neighbour is DC or not intra */
+    imola_cabac_bypass(c, 0);
+    imola_cabac_bin(c, IMOLA_CX_CHROMA_PRED, 0);        /* chroma = luma mode */
+    for (unsigned k = 0; k < 2; k++) {
+        for (unsigned i = 0; i < nc; i++) {
+            imola_cabac_bin(c, IMOLA_CX_CBF_CHROMA, lc[k][i] != 0);
+        }
+    }
+    imola_cabac_bin(c, IMOLA_CX_CBF_LUMA + 1, ly != 0);
+    if (ly) {
+        imola_hevc_residual(c, ly, false);
+    }
+    for (unsigned k = 0; k < 2; k++) {
+        for (unsigned i = 0; i < nc; i++) {
+            if (lc[k][i]) {
+                imola_hevc_residual(c, lc[k][i], true);
+            }
+        }
+    }
+}
+
+/* The block differs from what the decoder shows by more than one step of 8 bit. */
+static inline bool imola_hevc_changed(const ImolaHevc *h, const ImolaHevcSrc *src, const ImolaHevcRec *rec, size_t at)
+{
+    int t = 2 << (h->depth - 8);
+
+    return abs(src->y[at] - rec->y[at]) > t || abs(src->c[0][at] - rec->c[0][2 * at]) > t ||
+           abs(src->c[1][at] - rec->c[1][2 * at]) > t;
 }
 
 /*
- * One slice NAL.  IDR: all-intra picture; else poc (display position since the IDR, mod 256) and an all-skip picture
- * that copies the picture decoded before it, at POC prev.  The size, 0 if dst is too small.
+ * One slice NAL of the picture src.  IDR: every block is coded; else poc (display position since the IDR, mod 256) and
+ * the blocks that differ from the picture decoded before it, at POC prev.  rec holds that picture and gets this one.
+ * The size, 0 if dst is too small.
  */
-static inline size_t imola_hevc_slice(const ImolaHevc *h, bool idr, unsigned poc, unsigned prev, uint8_t *dst, size_t cap)
+static inline size_t imola_hevc_slice(const ImolaHevc *h, bool idr, unsigned poc, unsigned prev,
+                                      const ImolaHevcSrc *src, ImolaHevcRec *rec, uint8_t *dst, size_t cap)
 {
     unsigned cx = imola_hevc_ctbs_w(h), cy = imola_hevc_ctbs_h(h);
     size_t n = imola_hevc_slice_max(h) / 2;
     uint8_t *rbsp = dst + cap - n;              /* the rbsp waits in the end of dst */
     ImolaBw w = { .buf = rbsp, .cap = n };
     ImolaCabac c;
+    uint8_t split_above[IMOLA_HEVC_GRID / 2] = { 0 }, skip_above[IMOLA_HEVC_GRID] = { 0 };
 
     if (cap < n * 2) {
         return 0;
@@ -392,23 +534,41 @@ static inline size_t imola_hevc_slice(const ImolaHevc *h, bool idr, unsigned poc
     if (w.nbits) {
         imola_bw_bits(&w, 0, 8 - w.nbits);
     }
-    imola_cabac_init_slice(&c, &w, !idr, 26);
+    imola_cabac_init_slice(&c, &w, !idr, IMOLA_HEVC_QP);
     for (unsigned y = 0; y < cy; y++) {
+        uint8_t split_left = 0, skip_left[2] = { 0 };
+
         for (unsigned x = 0; x < cx; x++) {
-            imola_cabac_bin(&c, IMOLA_CX_SPLIT, 0);     /* 64x64, all neighbours the same depth */
-            if (idr) {
-                imola_cabac_bin(&c, IMOLA_CX_PREV_INTRA, 1);
-                imola_cabac_bypass(&c, 1);              /* mpm_idx 1 = DC, as every neighbour is DC */
-                imola_cabac_bypass(&c, 0);
-                imola_cabac_bin(&c, IMOLA_CX_CHROMA_PRED, 0);   /* chroma = luma mode */
-                imola_cabac_bin(&c, IMOLA_CX_CBF_CHROMA, 0);    /* cb, cr; the four 32x32 transform blocks follow */
-                imola_cabac_bin(&c, IMOLA_CX_CBF_CHROMA, 0);
-                for (unsigned i = 0; i < 4; i++) {
-                    imola_cabac_bin(&c, IMOLA_CX_CBF_LUMA, 0);
-                }
-            } else {
-                imola_cabac_bin(&c, IMOLA_CX_SKIP + (x > 0) + (y > 0), 1);
+            bool code[4], split = idr;
+
+            for (unsigned i = 0; i < 4; i++) {
+                size_t at = (size_t)(2 * y + i / 2) * IMOLA_HEVC_GRID + 2 * x + i % 2;
+
+                code[i] = idr || imola_hevc_changed(h, src, rec, at);
+                split |= code[i];
             }
+            imola_cabac_bin(&c, IMOLA_CX_SPLIT + split_left + split_above[x], split);
+            if (!split) {
+                imola_cabac_bin(&c, IMOLA_CX_SKIP + skip_left[0] + skip_above[2 * x], 1);
+                skip_left[0] = skip_left[1] = skip_above[2 * x] = skip_above[2 * x + 1] = 1;
+            } else {
+                for (unsigned i = 0; i < 4; i++) {
+                    unsigned bx = 2 * x + i % 2, by = i / 2;
+
+                    imola_cabac_bin(&c, IMOLA_CX_SPLIT, 0);     /* 32x32 */
+                    if (!idr) {
+                        imola_cabac_bin(&c, IMOLA_CX_SKIP + skip_left[by] + skip_above[bx], !code[i]);
+                        if (code[i]) {
+                            imola_cabac_bin(&c, IMOLA_CX_PRED_MODE, 1);
+                        }
+                    }
+                    if (code[i]) {
+                        imola_hevc_intra(&c, h, src, rec, bx, 2 * y + by);
+                    }
+                    skip_left[by] = skip_above[bx] = !code[i];
+                }
+            }
+            split_left = split_above[x] = split;
             imola_cabac_end(&c, x == cx - 1 && y == cy - 1);
         }
     }

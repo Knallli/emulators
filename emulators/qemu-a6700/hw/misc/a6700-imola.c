@@ -100,6 +100,7 @@ typedef struct {
     uint32_t period;                    /* an IDR every this many pictures, 0 = the first only [A] */
     bool reorder;                       /* HEVC with M > 1: decode order differs from display order */
     uint32_t prev_poc;                  /* display position of the unit decoded before */
+    uint32_t in_width, in_height, in_line; /* the input picture of the start's baseband block; 0: not readable */
     uint64_t pts0;
     uint32_t es_wp, pic, since_idr, idr_count;
 } ImolaCh;
@@ -347,11 +348,66 @@ static uint32_t imola_enc_start(A6700Imola *s, int mbox, const uint8_t *cmd)
     }
     c->pts0 = ((uint64_t)(uint32_t)ldl_le_p(cp + 4) << 32 | (uint32_t)ldl_le_p(cp + 8)) ?: 90000;
     c->reorder = c->stream == IMOLA_CODEC_HEVC && cp[0x18] > 1;
+    c->in_width = ldl_le_p(bb + 0xc);
+    c->in_height = ldl_le_p(bb + 0x10);
+    c->in_line = ldl_le_p(bb + 0x24);
+    if (!c->in_width || c->in_width % 4 || c->in_width > IMOLA_HEVC_MAX_SIDE || !c->in_height ||
+        c->in_height > IMOLA_HEVC_MAX_SIDE || c->in_line != c->in_width / 4 * 5) {
+        c->in_line = 0;
+    }
     c->es_wp = c->pic = c->since_idr = c->idr_count = 0;
     c->started = true;
     c->seq = cmd[9];
     imola_event(s, mbox, id, IMOLA_MSG_START_DONE, c->seq, 0, NULL, IMOLA_START_NS);
     return IMOLA_REPLY_DONE;
+}
+
+/* The picture the writer codes and the one a decoder of channel n has (not state a boot checkpoint needs). */
+static ImolaHevcSrc imola_src;
+static ImolaHevcRec imola_rec[IMOLA_CHANNELS];
+
+/*
+ * One sample per 32x32 block of the input picture at addr.  [O] The start's baseband block gives the size (words +0xc,
+ * +0x10) and the bytes of a line (+0x24: 4800 for 3840), the picture's EncParam block its address (+0).  [A] The layout
+ * is the one of the CP's movie plane in this model (cp_rc_link10: 4 pixels in 5 bytes, a byte = 4 bit Y over 4 bit
+ * Cb / Cr, full-range BT.709).  A buffer nobody has written (all sampled bytes 0) is no picture: grey.
+ */
+static void imola_hevc_source(const ImolaCh *c, uint32_t addr)
+{
+    unsigned bw = (c->hevc.width + 31) / 32, bh = (c->hevc.height + 31) / 32, shift = c->hevc.depth - 8;
+    bool read = c->in_line && c->in_width == c->hevc.width && c->in_height == c->hevc.height &&
+                imola_ram_ok(addr, (size_t)c->in_line * c->in_height);
+    g_autofree uint8_t *line = read ? g_malloc(c->in_line) : NULL;
+    unsigned any = 0;
+
+    for (unsigned y = 0; y < bh; y++) {
+        if (read) {
+            address_space_read(&address_space_memory,
+                               IMOLA_DRAM + addr + (uint64_t)c->in_line * MIN(32 * y + 16, c->in_height - 1),
+                               MEMTXATTRS_UNSPECIFIED, line, c->in_line);
+        }
+        for (unsigned x = 0; x < bw; x++) {
+            size_t at = (size_t)y * IMOLA_HEVC_GRID + x;
+            unsigned px = MIN(32 * x + 16, c->hevc.width - 1) & ~1u;
+            const uint8_t *p = read ? line + px / 4 * 5 + (px & 2) : NULL;
+            int luma = p ? (p[0] >> 4) * 17 : 0, cb = p ? ((p[0] & 15) - 8) * 128 / 7 : 0,
+                cr = p ? ((p[1] & 15) - 8) * 128 / 7 : 0;
+
+            any |= p ? p[0] | p[1] : 0;
+            imola_src.y[at] = (16 + luma * 219 / 255) << shift;     /* the stream is limited range */
+            imola_src.c[0][at] = (128 + cb * 224 / 255) << shift;
+            imola_src.c[1][at] = (128 + cr * 224 / 255) << shift;
+        }
+    }
+    if (!any) {
+        for (unsigned y = 0; y < bh; y++) {
+            for (unsigned x = 0; x < bw; x++) {
+                size_t at = (size_t)y * IMOLA_HEVC_GRID + x;
+
+                imola_src.y[at] = imola_src.c[0][at] = imola_src.c[1][at] = 128 << shift;
+            }
+        }
+    }
 }
 
 /* 0x1f: one access unit into the ES buffer, its nal_info, then the two picture events. */
@@ -390,7 +446,13 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
         if (idr) {
             head = imola_hevc_headers(&c->hevc, au, IMOLA_HEVC_HEADERS_MAX);
         }
-        slice = imola_hevc_slice(&c->hevc, idr, disp, c->prev_poc, au + head, slice_cap);
+        {
+            uint64_t par = ldq_le_p(cmd + 0x18);
+
+            imola_hevc_source(c, imola_ram_ok(par, 4) ? imola_ldl(par) : 0);
+        }
+        slice = imola_hevc_slice(&c->hevc, idr, disp, c->prev_poc, &imola_src, &imola_rec[id & 7], au + head,
+                                 slice_cap);
         c->prev_poc = disp;
     } else {
         if (idr) {
