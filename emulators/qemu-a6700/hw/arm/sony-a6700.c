@@ -4137,7 +4137,7 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
  */
 #define A6700_APAUDIO_RES   10
 typedef struct A6700ApAudio {
-    bool on, started;
+    bool on, started, ending;
     uint32_t shm, pcm, pcm_size, es, es_size, aug, aug_size;
     uint32_t rp, wp_es, wp_aug;     /* DSP pointers (bus addresses) */
     uint32_t au_bytes, frame, au_samples, type, sbytes;
@@ -4152,6 +4152,7 @@ static const VMStateDescription vmstate_a6700_apaudio = {
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(on, A6700ApAudio),
         VMSTATE_BOOL(started, A6700ApAudio),
+        VMSTATE_BOOL(ending, A6700ApAudio),
         VMSTATE_UINT32(shm, A6700ApAudio),
         VMSTATE_UINT32(pcm, A6700ApAudio),
         VMSTATE_UINT32(pcm_size, A6700ApAudio),
@@ -4228,7 +4229,7 @@ static void a6700_apaudio_results(A6700ApAudio *a)
     a->nres -= n;
 }
 
-static void a6700_apaudio_encode(A6700ApAudio *a, bool last);
+static void a6700_apaudio_encode(A6700ApAudio *a);
 
 static void a6700_apaudio_command(A6700ApAudio *a, const uint8_t *c, uint32_t id)
 {
@@ -4291,11 +4292,14 @@ static void a6700_apaudio_command(A6700ApAudio *a, const uint8_t *c, uint32_t id
          * [O host] bit 31 of an AAUG entry's first word is the end flag (av-cam 0x14a52c): the host's AU pop then
          * builds an end AINFO and raises the audio stop completion. The host consumes an entry only while the ES write
          * pointer moved (0x28ddf4), so the flag sits on a last AU that has data [O]. [I] it is the AU holding the PCM
-         * that is left in the ring when STOP arrives, padded with zeros.
+         * that is left in the ring when STOP arrives, padded with zeros. STOP drains every full AU first; if the ES
+         * or AAUG ring is full the flagged AU and the result follow on a later doorbell (encode posts the result).
          */
-        a6700_apaudio_encode(a, false);
-        a6700_apaudio_encode(a, true);
-        a->started = false;
+        a->ending = a->started;
+        if (a->ending) {
+            a6700_apaudio_encode(a);
+            return;
+        }
         break;
     case 0x07: case 0x23: case 0x35: case 0x38: case 0x45: case 0x46:
         break;
@@ -4306,12 +4310,12 @@ static void a6700_apaudio_command(A6700ApAudio *a, const uint8_t *c, uint32_t id
     a6700_apaudio_post(a, id + 1);
 }
 
-static void a6700_apaudio_encode(A6700ApAudio *a, bool last)
+static void a6700_apaudio_encode(A6700ApAudio *a)
 {
     uint8_t *au = g_malloc(a->au_bytes), ent[0x20];
     uint32_t wp = a6700_apaudio_ld(a, 0), n = 0;
 
-    while (a->started && n < 10) {
+    while (a->started && (n < 10 || a->ending)) {
         uint32_t avail = wp >= a->rp ? wp - a->rp : wp + a->pcm_size - a->rp;
         uint32_t es_end = a->es + a->es_size, es_rp = a6700_apaudio_ld(a, 8);
         uint32_t es_free = (es_rp > a->wp_es ? es_rp - a->wp_es : es_rp + a->es_size - a->wp_es);
@@ -4319,8 +4323,9 @@ static void a6700_apaudio_encode(A6700ApAudio *a, bool last)
         uint32_t first;
 
         uint32_t got = MIN(avail, a->au_bytes);
+        bool last = a->ending && avail <= a->au_bytes;
 
-        if ((avail < a->au_bytes && !last) || es_free <= a->au_bytes || aug_next == a6700_apaudio_ld(a, 0x10)) {
+        if ((avail < a->au_bytes && !a->ending) || es_free <= a->au_bytes || aug_next == a6700_apaudio_ld(a, 0x10)) {
             break;
         }
         first = MIN(a->au_bytes, a->pcm + a->pcm_size - a->rp);
@@ -4358,7 +4363,8 @@ static void a6700_apaudio_encode(A6700ApAudio *a, bool last)
         a->sample += a->au_samples;
         n++;
         if (last) {
-            break;
+            a->started = a->ending = false;
+            a6700_apaudio_post(a, 0x44);
         }
     }
     if (n) {
@@ -4393,7 +4399,7 @@ static void a6700_apaudio_bell(A6700Sabin *s, uint32_t value)
         }
         a6700_apaudio_st(a, 0x100, 0);
     }
-    a6700_apaudio_encode(a, false);
+    a6700_apaudio_encode(a);
     a6700_apaudio_results(a);
 }
 
