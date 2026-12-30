@@ -731,6 +731,56 @@ static const struct { hwaddr base; uint32_t size; } cp_isp_live[] = {
 #define CP_SACORE_STRIDE    0x10000ULL
 #define CP_SACORE_INTID     0x7F
 #define CP_SACORE_START_NS  100000      /* [A] */
+/*
+ * cp-znr-handshake: [O] the ZoomNrEe driver stops a running stream by writing 2 to the word at
+ * [core +0x110] + 0x1F8 (0xB54B78, writer 0x518888: only 0 and 2) and waits without a timeout until
+ * it reads 3 (0xB54CFA, reader 0x518630).  [I] the DSP program MN_SAZNRSA07 writes the 3; +0x110 is a
+ * CP byte address (the driver's own block pointer, translated by the identity table below 2 GiB).
+ * [A] the DSP answers within one audio frame; nothing else of the block is written.
+ */
+#define CP_ZNR_FRAME_NS     10000000    /* [A] */
+#define CP_ZNR_HANDSHAKE    0x1F8
+
+static A6700Sabin *cp_sacore_unit[5];
+static struct CpZnr {
+    int32_t core;
+    QEMUTimer *timer;
+} cp_znr = { -1 };
+
+static void cp_znr_tick(void *opaque)
+{
+    A6700Sabin *s = cp_znr.core >= 0 ? cp_sacore_unit[cp_znr.core] : NULL;
+    uint32_t block = s ? s->r[0x110 / 4] : 0;
+    uint8_t w[4];
+
+    if (!s || !(s->r[0] & 1) || !block) {
+        return;
+    }
+    if (address_space_read(&address_space_memory, (hwaddr)block + CP_ZNR_HANDSHAKE,
+                           MEMTXATTRS_UNSPECIFIED, w, 4) == MEMTX_OK && ldl_le_p(w) == 2) {
+        stl_le_p(w, 3);
+        address_space_write(&address_space_memory, (hwaddr)block + CP_ZNR_HANDSHAKE,
+                            MEMTXATTRS_UNSPECIFIED, w, 4);
+    }
+    timer_mod(cp_znr.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_ZNR_FRAME_NS);
+}
+
+static const VMStateDescription vmstate_cp_znr = {
+    .name = "a6700-cp-znr",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(core, struct CpZnr),
+        VMSTATE_TIMER_PTR(timer, struct CpZnr),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void cp_znr_reset(void *opaque)
+{
+    timer_del(cp_znr.timer);
+    cp_znr.core = -1;
+}
 
 static int64_t cp_sacore_run(A6700Sabin *s)
 {
@@ -748,6 +798,15 @@ static int64_t cp_sacore_run(A6700Sabin *s)
         tag[12] = 0;
         for (unsigned i = 0; i < ARRAY_SIZE(known); i++) {
             if (!strcmp(tag, known[i])) {
+                if (i == 0) {
+                    for (unsigned n = 0; n < ARRAY_SIZE(cp_sacore_unit); n++) {
+                        if (cp_sacore_unit[n] == s) {
+                            cp_znr.core = n;
+                        }
+                    }
+                    timer_mod(cp_znr.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                              CP_SACORE_START_NS + CP_ZNR_FRAME_NS);
+                }
                 return CP_SACORE_START_NS;
             }
         }
@@ -15951,9 +16010,12 @@ static void sony_a6700_cp_init_body(MachineState *machine)
         error_printf("sony-a6700-cp: cp-audio=on: audio DMA 0xF48A1000, 48 kHz, silence [A]\n");
     }
     if (s->cp_sacore) {
+        cp_znr.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_znr_tick, NULL);
+        vmstate_register(NULL, 0, &vmstate_cp_znr, &cp_znr);
+        qemu_register_reset(cp_znr_reset, NULL);
         for (unsigned n = 0; n < 5; n++) {
             /* above cp-isp's plain storage at the same pages */
-            a6700_sabin_create(sysmem, CP_SACORE_BASE + n * CP_SACORE_STRIDE, 2,
+            cp_sacore_unit[n] = a6700_sabin_create(sysmem, CP_SACORE_BASE + n * CP_SACORE_STRIDE, 2,
                                qdev_get_gpio_in(gic, CP_SACORE_INTID + 3 * n - 32),
                                "a6700-cp-sacore", &vmstate_cp_sacore, 0, cp_sacore_run);
         }

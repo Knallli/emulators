@@ -106,7 +106,7 @@ static void a6700_sabin_reset(void *opaque)
     qemu_set_irq(s->irq, 0);
 }
 
-static void a6700_sabin_create(MemoryRegion *sysmem, hwaddr base, int priority, qemu_irq irq,
+static A6700Sabin *a6700_sabin_create(MemoryRegion *sysmem, hwaddr base, int priority, qemu_irq irq,
                                const char *name, const VMStateDescription *vmsd,
                                uint32_t done_bits, int64_t (*run)(A6700Sabin *s))
 {
@@ -120,6 +120,7 @@ static void a6700_sabin_create(MemoryRegion *sysmem, hwaddr base, int priority, 
     memory_region_add_subregion_overlap(sysmem, base, &s->mr, priority);
     vmstate_register(NULL, (int)(base >> 12), vmsd, s);
     qemu_register_reset(a6700_sabin_reset, s);
+    return s;
 }
 
 #endif
