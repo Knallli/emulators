@@ -14,6 +14,8 @@
 #define A6700_SABIN_SIZE      0x1000
 #define A6700_SABIN_PENDING   (0x104 / 4)
 #define A6700_SABIN_ENABLE    (0x108 / 4)
+#define A6700_SABIN_PENDING2  (0x204 / 4)   /* channel 2, only the AP's audio jobs use it */
+#define A6700_SABIN_ENABLE2   (0x208 / 4)
 #define A6700_SABIN_HDR       0x100
 #define A6700_SABIN_MAGIC     0x91130AAAu
 
@@ -21,6 +23,7 @@ typedef struct A6700Sabin A6700Sabin;
 struct A6700Sabin {
     MemoryRegion mr;
     qemu_irq irq;
+    qemu_irq irq2;                  /* channel 2, NULL where not wired */
     QEMUTimer *timer;
     uint32_t r[A6700_SABIN_SIZE / 4];
     bool level;
@@ -37,6 +40,10 @@ static void a6700_sabin_update(A6700Sabin *s)
         s->level = level;
         qemu_set_irq(s->irq, level);
     }
+    if (s->irq2) {
+        qemu_set_irq(s->irq2, (s->r[0] & 1) &&
+                              (s->r[A6700_SABIN_PENDING2] & s->r[A6700_SABIN_ENABLE2] & 0xFF));
+    }
 }
 
 static void a6700_sabin_done(void *opaque)
@@ -46,6 +53,9 @@ static void a6700_sabin_done(void *opaque)
     s->r[1] &= ~1u;                 /* [A] the run bit drops */
     s->r[0x100 / 4] |= 1;
     s->r[A6700_SABIN_PENDING] |= s->done_bits ? s->done_bits : s->r[A6700_SABIN_ENABLE] & 0xFF;
+    if (s->irq2 && !s->done_bits) {
+        s->r[A6700_SABIN_PENDING2] |= s->r[A6700_SABIN_ENABLE2] & 0xFF;
+    }
     a6700_sabin_update(s);
 }
 
@@ -61,7 +71,7 @@ static void a6700_sabin_write(void *opaque, hwaddr offset, uint64_t value, unsig
     A6700Sabin *s = opaque;
     uint32_t old = s->r[offset / 4];
 
-    if (offset == A6700_SABIN_PENDING * 4) {
+    if (offset == A6700_SABIN_PENDING * 4 || (s->irq2 && offset == A6700_SABIN_PENDING2 * 4)) {
         s->r[offset / 4] = old & ~(uint32_t)value;
         a6700_sabin_update(s);
         return;

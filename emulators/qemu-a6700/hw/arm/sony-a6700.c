@@ -4108,7 +4108,17 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
  * 0x11ad814, CP twin 0x6a80f0]: +0 image address >> 2 (a 34-bit bus address), +4 pitch, +8 / +0xC
  * x / y offset, +0x10 / +0x14 width / height, all in 16-bit pixels [I], +0x18 = 1 for 10 bit
  * (not modelled: the job stays unknown [U]), +0x1C the pattern of a pixel pair.
+ *
+ * Audio programs (SA AUD DRV, queue 0x930101) are started differently [O av-cam 0x30a090..0x30a3b4]:
+ * the program sits in the unit's local window, +0x08 = 0xA0000000 | offset (+0x30/+0x60 stay 0),
+ * +0x00 bit0 and +0x04 bit0 start it, +0x108 enables bit 7.  The ISR (0x2fd960) turns the pending bits
+ * into the job-event message that the command server needs before it answers the driver's confirm.
+ * Their microcode is not executed [A]: the job ends after A6700_APSABIN_LOCAL_NS with the enabled
+ * bits pending and writes nothing, so a sample job leaves the ES ring as it is (silence).  The
+ * job also enables channel 2 (+0x204 pending, +0x208 enable, INTID 0x2C + 3 * unit [I]); the server
+ * needs both events, and the unit raises both when the job ends [A].
  */
+#define A6700_APSABIN_LOCAL_NS  20000             /* [A] the time an audio job takes */
 #define A6700_APSABIN_DRAM      0x400000000ULL    /* 32-bit bus addresses of AP DRAM */
 #define A6700_APSABIN_MAX_DIM   8192
 #define A6700_APSABIN_BYTES_PER_US 1000           /* [A] the time a job takes */
@@ -4122,6 +4132,11 @@ static uint64_t a6700_apsabin_job(A6700Sabin *s)
     uint64_t dst;
     uint32_t pitch, width, height, x0, y0;
 
+    s->done_bits = 1;
+    if (!prog && (s->r[0x08 / 4] >> 28) == 0xA) {
+        s->done_bits = 0;           /* the enabled bits */
+        return 1;
+    }
     if (prog < 0x100 || prog > UINT32_MAX || par > UINT32_MAX ||
         address_space_read(&address_space_memory, A6700_APSABIN_DRAM + prog - 0x100,
                            MEMTXATTRS_UNSPECIFIED, hdr, sizeof(hdr)) != MEMTX_OK ||
@@ -4158,6 +4173,9 @@ static int64_t a6700_apsabin_run(A6700Sabin *s)
 {
     uint64_t bytes = a6700_apsabin_job(s);
 
+    if (bytes && !s->done_bits) {
+        return A6700_APSABIN_LOCAL_NS;
+    }
     if (bytes) {
         return bytes * 1000 / A6700_APSABIN_BYTES_PER_US;
     }
@@ -4180,8 +4198,10 @@ static void a6700_create_apsabin(MemoryRegion *sysmem, DeviceState *gic)
     static const hwaddr base[] = { 0xF3070000, 0xF3080000, 0xF3170000, 0xF3180000 };
 
     for (unsigned i = 0; i < ARRAY_SIZE(base); i++) {
-        a6700_sabin_create(sysmem, base[i], 1, qdev_get_gpio_in(gic, 0x2A - 32 + 3 * i),
-                           "a6700-apsabin", &vmstate_a6700_apsabin, 1, a6700_apsabin_run);
+        A6700Sabin *u = a6700_sabin_create(sysmem, base[i], 1, qdev_get_gpio_in(gic, 0x2A - 32 + 3 * i),
+                                           "a6700-apsabin", &vmstate_a6700_apsabin, 1, a6700_apsabin_run);
+
+        u->irq2 = qdev_get_gpio_in(gic, 0x2C - 32 + 3 * i);     /* [I] channel 2 of the three per unit */
     }
 }
 
