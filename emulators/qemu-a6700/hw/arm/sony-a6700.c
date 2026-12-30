@@ -4130,15 +4130,17 @@ static void a6700_create_gpe(MemoryRegion *sysmem, DeviceState *gic, unsigned id
  * pointers at +0x00, the DSP pointers at +0x20, the command mailbox at +0x100 (valid, count, commands)
  * and ten result slots of 0x20 bytes at +0x200.  The program takes PCM from its ring up to the host's write
  * pointer and writes whole access units to the ES ring with one 0x20-byte entry each to the AAUG ring.
- * [A] one access unit = one video frame of audio (the host's own table), the ES is the PCM re-ordered to
- * big endian for the MP4 types and copied for the others; the AAUG entry flags are 0.
+ * [A] one access unit = one video frame of audio (the host's own table); the AAUG entry flags are 0.
+ * [I] byte order: the clip writer declares 16 bit audio samples as big endian signed PCM ('twos' sample
+ * entry, libmpr) and copies the ES, so the MP4 LPCM type (DSP type 6) is swapped per sample; [U] whether the
+ * other types, and 24 bit, are swapped by the real program (copied here).
  */
 #define A6700_APAUDIO_RES   10
 typedef struct A6700ApAudio {
     bool on, started;
     uint32_t shm, pcm, pcm_size, es, es_size, aug, aug_size;
     uint32_t rp, wp_es, wp_aug;     /* DSP pointers (bus addresses) */
-    uint32_t au_bytes, frame, au_samples, type;
+    uint32_t au_bytes, frame, au_samples, type, sbytes;
     uint64_t sample;
     uint32_t slot, nres, res[A6700_APAUDIO_RES];
 } A6700ApAudio;
@@ -4162,6 +4164,7 @@ static const VMStateDescription vmstate_a6700_apaudio = {
         VMSTATE_UINT32(wp_aug, A6700ApAudio),
         VMSTATE_UINT32(au_bytes, A6700ApAudio),
         VMSTATE_UINT32(frame, A6700ApAudio),
+        VMSTATE_UINT32(sbytes, A6700ApAudio),
         VMSTATE_UINT32(au_samples, A6700ApAudio),
         VMSTATE_UINT32(type, A6700ApAudio),
         VMSTATE_UINT64(sample, A6700ApAudio),
@@ -4250,12 +4253,17 @@ static void a6700_apaudio_command(A6700ApAudio *a, const uint8_t *c, uint32_t id
         static const uint32_t chs[] = { 1, 2, 4, 6, 8 };
         static const uint32_t smp[] = { 2002, 2000, 1920, 1602, 960, 801 };
         uint32_t ci = ldl_le_p(c + 0x1C), bi = ldl_le_p(c + 0x20);
-        GString *g = g_string_new("");
 
+        if (ci >= ARRAY_SIZE(chs) || (bi != 0 && bi != 2)) {
+            a->started = false;
+            error_report("a6700-apaudio: START refused, channel index %u / bit index %u unknown", ci, bi);
+            return;
+        }
         a->type = ldl_le_p(c + 0x14);
         a->rp = ldl_le_p(c + 8);
         a->sample = ldl_le_p(c + 0xC) | (uint64_t)ldl_le_p(c + 0x10) << 32;
-        a->frame = (ci < 5 ? chs[ci] : 0) * (bi == 0 ? 2 : bi == 2 ? 3 : 0);
+        a->sbytes = bi == 0 ? 2 : 3;
+        a->frame = chs[ci] * a->sbytes;
         /* [O host] DSP types 2, 5, 6, 7 (host codec 2..5) take 0x5a0 samples per AU, the others (8..11)
          * one video frame of audio, [U] where the frame rate index sits in the payload: the first small word. */
         a->au_samples = 0;
@@ -4268,15 +4276,6 @@ static void a6700_apaudio_command(A6700ApAudio *a, const uint8_t *c, uint32_t id
                 a->au_samples = v < ARRAY_SIZE(smp) ? smp[v] : 0;
             }
         }
-        for (int i = 8; i < 0x3c; i += 4) {
-            g_string_append_printf(g, " %x", ldl_le_p(c + i));
-        }
-        if (!a->frame) {
-            a->frame = 4;           /* [A] 16 bit stereo, the CP's ring unit */
-        }
-        error_report("a6700-apaudio: START type %u frame %u au_samples %u words:%s", a->type, a->frame,
-                     a->au_samples, g->str);
-        g_string_free(g, true);
         a->au_bytes = a->au_samples * a->frame;
         a->started = a->au_bytes && a->pcm_size && a->es_size && a->aug_size;
         if (!a->started) {
@@ -4316,6 +4315,16 @@ static void a6700_apaudio_encode(A6700ApAudio *a)
         address_space_read(&address_space_memory, A6700_APSABIN_DRAM + a->rp, MEMTXATTRS_UNSPECIFIED, au, first);
         address_space_read(&address_space_memory, A6700_APSABIN_DRAM + a->pcm, MEMTXATTRS_UNSPECIFIED,
                            au + first, a->au_bytes - first);
+        if (a->type == 6) {
+            for (uint32_t k = 0; k + a->sbytes <= a->au_bytes; k += a->sbytes) {
+                for (uint32_t m = 0; m < a->sbytes / 2; m++) {
+                    uint8_t t = au[k + m];
+
+                    au[k + m] = au[k + a->sbytes - 1 - m];
+                    au[k + a->sbytes - 1 - m] = t;
+                }
+            }
+        }
         a->rp += a->au_bytes;
         if (a->rp >= a->pcm + a->pcm_size) {
             a->rp -= a->pcm_size;
