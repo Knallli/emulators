@@ -8,7 +8,10 @@
  * 2 = 8, else 12 (0x00511C74).  [I] port 0 is the capture ring (the driver takes its address as
  * the input write pointer), ports 1 and 2 only read memory.  [A] the captured signal is
  * silence: the ring is cleared when port 0 starts and never written again.  [U] the sample
- * clock's source and the serial port behind it.
+ * clock's source and the serial port behind it.  [O] The driver starts port 0 about 0.2 s
+ * before it writes the format register 0xF48A0C20 (mode 1), and the ring it sized for mode 1
+ * (180 units of 0x1800 bytes = 1536 frames of 4 bytes) is consumed by the ADF at one unit per
+ * 32 ms; so the byte rate follows the register as it is now, not as it was at the start.
  *
  * No timer and no event: the address is computed from guest time when it is read.  The other
  * registers of the page are storage.  Include after the QEMU headers (and a6700-layout.h).
@@ -31,18 +34,35 @@ typedef struct A6700CpAudio {
     uint32_t rate[A6700_CPAUDIO_PORTS];     /* bytes per second; 0 = stopped */
 } A6700CpAudio;
 
+/* Bytes per second of the frame format now in 0xF48A0C20. */
+static uint32_t a6700_cpaudio_byte_rate(void)
+{
+    uint32_t mode = address_space_ldl_le(&address_space_memory, A6700_CPAUDIO_MODE,
+                                         MEMTXATTRS_UNSPECIFIED, NULL);
+
+    return A6700_CPAUDIO_HZ * (mode == 1 ? 4 : mode == 2 ? 8 : 12);
+}
+
 /* Brings +0x14 (and the running state) of a port up to the present. */
 static void a6700_cpaudio_settle(A6700CpAudio *s, unsigned n)
 {
     uint32_t *p = &s->r[n * A6700_CPAUDIO_STRIDE / 4];
     uint32_t base = p[0], size = p[1], start = p[3], end = p[4];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t rate;
     uint64_t done;
 
     if (!s->rate[n] || !size) {
         return;
     }
-    done = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->t0[n], s->rate[n],
-                    NANOSECONDS_PER_SECOND) & ~3ULL;
+    rate = a6700_cpaudio_byte_rate();
+    if (rate != s->rate[n]) {
+        /* The format changed while running: keep what was transferred so far. */
+        done = muldiv64(now - s->t0[n], s->rate[n], NANOSECONDS_PER_SECOND);
+        s->t0[n] = now - muldiv64(done, NANOSECONDS_PER_SECOND, rate);
+        s->rate[n] = rate;
+    }
+    done = muldiv64(now - s->t0[n], s->rate[n], NANOSECONDS_PER_SECOND) & ~3ULL;
     if (start - base >= size) {
         start = base;
     }
@@ -73,7 +93,6 @@ static void a6700_cpaudio_write(void *opaque, hwaddr offset, uint64_t value, uns
     A6700CpAudio *s = opaque;
     unsigned n = offset / A6700_CPAUDIO_STRIDE, reg = offset % A6700_CPAUDIO_STRIDE;
     uint32_t *p;
-    uint32_t mode;
 
     s->r[offset / 4] = value;
     if (n >= A6700_CPAUDIO_PORTS || !(value & 1) || (reg != 0x2C && reg != 0x38)) {
@@ -85,9 +104,7 @@ static void a6700_cpaudio_write(void *opaque, hwaddr offset, uint64_t value, uns
     if (reg == 0x2C) {
         return;
     }
-    mode = address_space_ldl_le(&address_space_memory, A6700_CPAUDIO_MODE,
-                                MEMTXATTRS_UNSPECIFIED, NULL);
-    s->rate[n] = A6700_CPAUDIO_HZ * (mode == 1 ? 4 : mode == 2 ? 8 : 12);
+    s->rate[n] = a6700_cpaudio_byte_rate();
     s->t0[n] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     p[5] = p[3];
     if (n == 0 && p[1] <= A6700_CPAUDIO_MAX_RING) {
