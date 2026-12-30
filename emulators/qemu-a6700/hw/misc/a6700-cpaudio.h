@@ -6,9 +6,11 @@
  * +0x1C from a software timer; no interrupt belongs to the block.  [O] 48 kHz (frames per video
  * field table 0x00511DD0: 800.8 at 59.94 Hz); bytes per frame by the mode in 0xF48A0C20: 1 = 4,
  * 2 = 8, else 12 (0x00511C74).  [I] port 0 is the capture ring (the driver takes its address as
- * the input write pointer), ports 1 and 2 only read memory.  [A] the captured signal is
- * silence: the ring is cleared when port 0 starts and never written again.  [U] the sample
- * clock's source and the serial port behind it.  [O] The driver starts port 0 about 0.2 s
+ * the input write pointer), ports 1 and 2 only read memory.  [A] the captured signal is an
+ * artificial microphone (owner decision 2026-12-30): a steady sine at -20 dBFS, 1 kHz left and
+ * 500 Hz right, for mode 1 as two signed 16-bit samples; other modes give silence ([U] their
+ * sample layout).  The tones repeat after 96 frames, so the ring is filled once per start or
+ * format change and the running port only moves its address.  [U] the sample clock's source and the serial port behind it.  [O] The driver starts port 0 about 0.2 s
  * before it writes the format register 0xF48A0C20 (mode 1), and the ring it sized for mode 1
  * (180 units of 0x1800 bytes = 1536 frames of 4 bytes) is consumed by the ADF at one unit per
  * 32 ms; so the byte rate follows the register as it is now, not as it was at the start.
@@ -25,7 +27,8 @@
 #define A6700_CPAUDIO_PORTS     3
 #define A6700_CPAUDIO_STRIDE    0x400
 #define A6700_CPAUDIO_HZ        48000
-#define A6700_CPAUDIO_MAX_RING  0x1000000   /* [A] bound on the ring cleared at start */
+#define A6700_CPAUDIO_MAX_RING  0x1000000   /* [A] bound on the ring filled at start */
+#define A6700_CPAUDIO_LEVEL     3277        /* [A] -20 dBFS */
 
 typedef struct A6700CpAudio {
     MemoryRegion mr;
@@ -41,6 +44,25 @@ static uint32_t a6700_cpaudio_byte_rate(void)
                                          MEMTXATTRS_UNSPECIFIED, NULL);
 
     return A6700_CPAUDIO_HZ * (mode == 1 ? 4 : mode == 2 ? 8 : 12);
+}
+
+/* Fills the capture ring (port 0) with the microphone signal in the current format. */
+static void a6700_cpaudio_fill(const A6700CpAudio *s)
+{
+    uint32_t base = s->r[0], size = s->r[1];
+    g_autofree uint8_t *buf = NULL;
+
+    if (!size || size > A6700_CPAUDIO_MAX_RING) {
+        return;
+    }
+    buf = g_malloc0(size);
+    if (s->rate[0] == A6700_CPAUDIO_HZ * 4) {
+        for (uint32_t i = 0; i < size / 4; i++) {
+            stw_le_p(buf + i * 4, (int)lrint(A6700_CPAUDIO_LEVEL * sin(2 * M_PI * (i % 48) / 48)));
+            stw_le_p(buf + i * 4 + 2, (int)lrint(A6700_CPAUDIO_LEVEL * sin(2 * M_PI * (i % 96) / 96)));
+        }
+    }
+    address_space_write(&address_space_memory, base, MEMTXATTRS_UNSPECIFIED, buf, size);
 }
 
 /* Brings +0x14 (and the running state) of a port up to the present. */
@@ -61,6 +83,9 @@ static void a6700_cpaudio_settle(A6700CpAudio *s, unsigned n)
         done = muldiv64(now - s->t0[n], s->rate[n], NANOSECONDS_PER_SECOND);
         s->t0[n] = now - muldiv64(done, NANOSECONDS_PER_SECOND, rate);
         s->rate[n] = rate;
+        if (n == 0) {
+            a6700_cpaudio_fill(s);
+        }
     }
     done = muldiv64(now - s->t0[n], s->rate[n], NANOSECONDS_PER_SECOND) & ~3ULL;
     if (start - base >= size) {
@@ -107,8 +132,8 @@ static void a6700_cpaudio_write(void *opaque, hwaddr offset, uint64_t value, uns
     s->rate[n] = a6700_cpaudio_byte_rate();
     s->t0[n] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     p[5] = p[3];
-    if (n == 0 && p[1] <= A6700_CPAUDIO_MAX_RING) {
-        address_space_set(&address_space_memory, p[0], 0, p[1], MEMTXATTRS_UNSPECIFIED);
+    if (n == 0) {
+        a6700_cpaudio_fill(s);
     }
 }
 

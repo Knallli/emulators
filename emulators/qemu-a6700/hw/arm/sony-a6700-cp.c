@@ -1075,7 +1075,7 @@ typedef struct SonyA6700CpState {
     uint32_t defon_explicit; /* E9605: CP_DEFON_* bits the command line set explicitly */
     uint64_t defon2_explicit; /* 2026-12-13 owner decision: CP_DEFON2_* bits set explicitly */
     bool dma330;             /* E9428: executing PL330 pair at 0xF1056000/0xF1057000 */
-    bool cp_audio;           /* audio DMA 0xF48A1000: silence, 48 kHz */
+    bool cp_audio;           /* audio DMA 0xF48A1000: test tone, 48 kHz */
     bool cp_sacore;          /* SA / ZIMA cores: end of job at command level */
     bool cp_jpeg;            /* E9470: CP hardware JPEG codec, decode path (a6700-cpjpeg) */
     char *cp_gpe;            /* E9502: CP GPE blocks, "fifo" = FIFO accounting (a6700-cpgpe); NULL = off;
@@ -16511,7 +16511,7 @@ static void sony_a6700_cp_init_body(MachineState *machine)
     if (s->cp_audio) {
         a6700_cpaudio_create(sysmem, 2);    /* above cp-store-f48a1 */
         cp_audio_fc_create(sysmem, 2);      /* above cp-store-f48ab */
-        error_printf("sony-a6700-cp: cp-audio=on: audio DMA 0xF48A1000, 48 kHz, silence [A]\n");
+        error_printf("sony-a6700-cp: cp-audio=on: audio DMA 0xF48A1000, 48 kHz, test tone as the microphone [A]\n");
     }
     if (s->cp_sacore) {
         cp_znr.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_znr_tick, NULL);
@@ -19733,7 +19733,7 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-audio",
                                           "[model] CP audio DMA 0xF48A1000 (three ports): the "
                                           "address advances at 48 kHz while a port runs, capture "
-                                          "is silence [A], no interrupt, no events; default: on, "
+                                          "is a test tone [A], no interrupt, no events; default: on, "
                                           "=off for a control");
     object_class_property_add_bool(oc, "cp-sacore", cp_get_sacore, cp_set_sacore);
     object_class_property_set_description(oc, "cp-sacore",
