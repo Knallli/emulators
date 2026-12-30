@@ -8682,14 +8682,14 @@ static unsigned cp_scene_row(unsigned y)
  * mid value 0x2000; [A] A = 14-bit sum of the zone's mean over 64 pixels.
  *
  * The same job's EC result block (bvkey): [O] the CP reads eight area sums at +0x10 of a 0x7C byte block whose
- * address is entry 11 of its own list at CP_OPD_EC_LIST (identical in every run and in the real camera's RAM
+ * address is entry 11 of the list of the area set at CP_OPD_AREAS (the item at 0x17BA264; identical in every run and in the real camera's RAM
  * dump) and turns each into an area level = gain x sum / (pixels / 4), the pixels from the area's rectangle
  * (x1, y1, x2, y2 on the detection plane, 8 bytes per area at CP_OPD_AREAS) and the gain byte at CP_OPD_GAIN.
  * Without them the area levels are zero, the level of an area against the reference reads -13 EV and the
  * exposure program's key (ExtInfo+0x170) is pulled down by that.  [A] the level scale is the zone's B, the
  * detection plane is the scene / 6 (the rectangles end at 337 x 229 of 2072 x 1382).
  */
-#define CP_OPD_EC_LIST      0x015B4A48
+#define CP_OPD_EC_LIST      0x015B4998
 #define CP_OPD_AREAS        0x015B4C04
 #define CP_OPD_GAIN         0x015B4B98
 #define CP_OPD_NAREAS       8
