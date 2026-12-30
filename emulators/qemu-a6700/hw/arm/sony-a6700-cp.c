@@ -8705,6 +8705,7 @@ static unsigned cp_scene_row(unsigned y)
  * the real camera's RAM dump.  [I] the unit takes them from there.  [A] the level scale is the zone's B, the detection
  * plane is the scene / 6 (the rectangles end at 337 x 229 of 2072 x 1382).  [U] where the gain byte reaches the unit:
  * it is still read from the CP's own variable.
+ * CP_OPD_GAIN is a stand-in that holds for firmware v2.00 only (a fixed CP RAM address); 0 there means no result.
  */
 #define CP_OPD_EC_BLOCK     0x4F28      /* from the output area base */
 #define CP_OPD_AREAS        0x5C8A      /* from the output area base */
