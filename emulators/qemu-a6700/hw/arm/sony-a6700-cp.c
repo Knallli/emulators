@@ -8698,15 +8698,16 @@ static unsigned cp_scene_row(unsigned y)
  * The same job's EC result block (bvkey): [O] the CP reads eight area sums at +0x10 of a 0x7C byte block that lies at a fixed
  * offset from the output area named by 0xF35917DC (the CP's own list of result addresses holds base + 0x4F28 as entry 11
  * in every run and in the real camera's RAM dump) and turns each into an area level = gain x sum / (pixels / 4), the
- * pixels from the area's rectangle (x1, y1, x2, y2 on the detection plane, 8 bytes per area at CP_OPD_AREAS) and the
- * gain byte at CP_OPD_GAIN.  Without the sums the area levels are zero, the level of an area against the reference
- * reads -13 EV and the exposure program's key (ExtInfo+0x170) is pulled down by that.  [A] the level scale is the
- * zone's B, the detection plane is the scene / 6 (the rectangles end at 337 x 229 of 2072 x 1382).  [U] the
- * registers the CP programs the areas and the gain with were not found: the rectangles and the gain are read from the
- * CP's own area table, which the CP derives them from for its normalisation too.
+ * pixels from the area's rectangle (x1, y1, x2, y2 on the detection plane, 8 bytes per area) and the gain byte at
+ * CP_OPD_GAIN.  Without the sums the area levels are zero, the level of an area against the reference reads -13 EV and
+ * the exposure program's key (ExtInfo+0x170) is pulled down by that.  [O] the eight rectangles stand at +0x5C8A (again
+ * at +0xFC8A) of the area that 0xF35917DC names: equal to the CP's own table 0x15B4C04 at job starts of a run and in
+ * the real camera's RAM dump.  [I] the unit takes them from there.  [A] the level scale is the zone's B, the detection
+ * plane is the scene / 6 (the rectangles end at 337 x 229 of 2072 x 1382).  [U] where the gain byte reaches the unit:
+ * it is still read from the CP's own variable.
  */
 #define CP_OPD_EC_BLOCK     0x4F28      /* from the output area base */
-#define CP_OPD_AREAS        0x015B4C04
+#define CP_OPD_AREAS        0x5C8A      /* from the output area base */
 #define CP_OPD_GAIN         0x015B4B98
 #define CP_OPD_NAREAS       8
 #define CP_OPD_PLANE        6
@@ -8723,7 +8724,7 @@ static void cp_opd_areas(uint32_t base, uint8_t luma[][CP_SCENE_W / CP_OPD_STEP 
     uint16_t rect[CP_OPD_NAREAS][4];
     uint8_t gain;
 
-    if (address_space_read(&address_space_memory, CP_OPD_AREAS, MEMTXATTRS_UNSPECIFIED, rect, sizeof(rect)) !=
+    if (address_space_read(&address_space_memory, base + CP_OPD_AREAS, MEMTXATTRS_UNSPECIFIED, rect, sizeof(rect)) !=
         MEMTX_OK ||
         address_space_read(&address_space_memory, CP_OPD_GAIN, MEMTXATTRS_UNSPECIFIED, &gain, 1) != MEMTX_OK ||
         !gain) {
