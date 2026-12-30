@@ -1050,6 +1050,10 @@
     "group": "model",
     "type": "bool"
    },
+   "cp-scene-file": {
+    "group": "param",
+    "type": "str"
+   },
    "cp-scu-cmd": {
     "group": "model",
     "type": "bool"

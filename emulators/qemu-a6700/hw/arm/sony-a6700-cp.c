@@ -29,6 +29,10 @@
 #include "a6700-qemu-compat.h"
 #include <errno.h>
 #include <math.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <sys/stat.h>
+#endif
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "chardev/char-fe.h"
@@ -8392,7 +8396,7 @@ static void cp_p2s_create(CpRegs *win, DeviceState *gic)
 
 /*
  * The scene of the simulated sensor [A]: a static test pattern (owner decision) in sensor coordinates, as RAW
- * samples.  Active area 2072 x 1382 = the geometry of the L0 write ports (+0x24 = 4144 bytes of 16-bit containers,
+ * samples.  With cp-scene-file it is a host picture instead (below).  Active area 2072 x 1382 = the geometry of the L0 write ports (+0x24 = 4144 bytes of 16-bit containers,
  * 1382 lines) [I].  CFA order RGGB, 14-bit samples, black level 512, white 16383: what the camera's own raw files
  * declare [O]; no sensor register or CamCore setting that fixes them is decoded.  Upper two thirds: 8 colour bars (white, yellow, cyan, green, magenta, red, blue, black);
  * below: a grey ramp, black at the left; a white frame at the edge, 8 lines wide so it survives the reduction to
@@ -8635,9 +8639,120 @@ static void cp_scene_expose(unsigned still_v, hwaddr dgain)
     }
 }
 
-/* 8-bit R, G, B of the pattern at one sensor position, before the exposure. */
+/*
+ * cp-scene-file (owner decision 2026-12-30; empty: the test pattern): the scene is the newest picture of a host file,
+ * written by scene-webcam.swift [A].  A 64-byte header (magic, width, height, buffer count, sequence number), then the
+ * buffers: CP_SCENE_W x CP_SCENE_H pixels of 8-bit linear-light R, G, B.  The writer fills buffer (seq + 1) % count
+ * and then publishes seq + 1.  One picture is taken when a new sensor frame starts to be delivered and held for that
+ * frame.  A still takes one at the end of its readout: all of its RAW comes from it, and the development reads that RAW.  The file is not guest
+ * state: a run with it neither loads nor saves a boot checkpoint (the launcher boots from ROM).
+ */
+#define CP_SCENE_HEAD   64
+#define CP_SCENE_BYTES  (CP_SCENE_W * CP_SCENE_H * 3)
+
+typedef struct CpSceneHead {
+    char magic[8];              /* "A6SCENE1" */
+    uint32_t width, height, buffers, zero;
+    uint64_t seq;               /* of the newest complete picture; 0: none yet */
+} CpSceneHead;
+
+static char *cp_scene_path;
+static const uint8_t *cp_scene_file;        /* the mapping; NULL: the test pattern */
+static uint8_t *cp_scene_held, *cp_scene_next;
+static uint64_t cp_scene_seq;               /* of the held picture */
+
+/* Hold the newest complete picture; a writer that overtakes the copy leaves the old one. */
+static void cp_scene_load(void)
+{
+    const CpSceneHead *h = (const CpSceneHead *)cp_scene_file;
+
+    for (unsigned attempt = 0; attempt < 4; attempt++) {
+        uint64_t seq = qatomic_load_acquire(&h->seq);
+        uint8_t *t;
+
+        if (seq == cp_scene_seq) {
+            return;
+        }
+        memcpy(cp_scene_next, cp_scene_file + CP_SCENE_HEAD + seq % h->buffers * CP_SCENE_BYTES, CP_SCENE_BYTES);
+        smp_rmb();
+        if (qatomic_read(&h->seq) - seq < h->buffers - 1) {
+            t = cp_scene_held;
+            cp_scene_held = cp_scene_next;
+            cp_scene_next = t;
+            cp_scene_seq = seq;
+            return;
+        }
+    }
+}
+
+/* Live view sensor frame `frame` is being delivered. */
+static void cp_scene_take(uint32_t frame)
+{
+    if (cp_scene_file && frame != cp_scene_frame) {
+        cp_scene_load();
+    }
+    cp_scene_frame = frame;
+}
+
+static void cp_scene_open(void)
+{
+    const CpSceneHead *h;
+    const char *why = "not supported on this host";
+
+    if (!cp_scene_path || !*cp_scene_path) {
+        return;
+    }
+#ifndef _WIN32
+    {
+        struct stat st;
+        int fd = open(cp_scene_path, O_RDONLY);
+        void *map;
+
+        if (fd < 0 || fstat(fd, &st)) {
+            why = strerror(errno);
+        } else if (st.st_size < CP_SCENE_HEAD + 2 * (off_t)CP_SCENE_BYTES) {
+            why = "too short for two pictures";
+        } else if ((map = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0)) == MAP_FAILED) {
+            why = strerror(errno);
+        } else {
+            h = map;
+            if (memcmp(h->magic, "A6SCENE1", 8) || h->width != CP_SCENE_W || h->height != CP_SCENE_H) {
+                why = "not a scene file of this sensor size";
+            } else if (h->buffers < 2 || h->buffers > 8 ||
+                       st.st_size < CP_SCENE_HEAD + h->buffers * (off_t)CP_SCENE_BYTES || !h->seq) {
+                why = "no complete picture in it";
+            } else {
+                cp_scene_file = map;
+                cp_scene_held = g_malloc0(CP_SCENE_BYTES);
+                cp_scene_next = g_malloc0(CP_SCENE_BYTES);
+                cp_scene_load();
+                why = cp_scene_seq ? NULL : "no picture could be read while the writer runs";
+            }
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+#endif
+    if (why) {
+        error_report("sony-a6700-cp: cp-scene-file %s: %s", cp_scene_path, why);
+        exit(1);
+    }
+}
+
+/* 8-bit R, G, B of the scene at one sensor position, before the exposure. */
 static void cp_scene_pat(unsigned x, unsigned y, uint8_t c[3])
 {
+    if (cp_scene_file) {
+        const uint8_t *p = cp_scene_held +
+                           (MIN(y, CP_SCENE_H - 1u) * CP_SCENE_W + MIN(x, CP_SCENE_W - 1u)) * 3;
+
+        c[0] = p[0];
+        c[1] = p[1];
+        c[2] = p[2];
+        return;
+    }
+
     static const uint8_t bar[8] = { 7, 6, 3, 2, 5, 4, 1, 0 };     /* bit 2 R, bit 1 G, bit 0 B */
     bool mark = (x >= 32 && x < 64 && y >= 32 && y < 224) || (x >= 32 && x < 160 && y >= 192 && y < 224);
     unsigned rgb = bar[x * 8 / CP_SCENE_W];
@@ -8679,6 +8794,9 @@ static unsigned cp_scene_row(unsigned y)
 {
     unsigned by = y - (CP_SCENE_H - CP_SCENE_BOX) / 2;
 
+    if (cp_scene_file) {
+        return y;               /* a host picture: no two rows are known to be equal */
+    }
     return (y < CP_SCENE_FRAME || y >= CP_SCENE_H - CP_SCENE_FRAME) | (y >= 32 && y < 224) << 1 |
            (y >= 192 && y < 224) << 2 | (by < CP_SCENE_BOX) << 3 |
            (by - CP_SCENE_BOX / 4 < CP_SCENE_BOX / 2) << 4 | (y < CP_SCENE_H * 2 / 3) << 5;
@@ -8765,7 +8883,11 @@ static void cp_opd_job(void)
 {
     static const uint32_t slot[2] = { 0x6000, 0x10000 };
     static const uint32_t stat[2] = { 0xF35910B8, 0xF3591578 };
-    /* derived from the constant pattern (the moving square stands where it stood at the first job) */
+    /*
+     * The constant pattern: derived once (the moving square stands where it stood at the first job).  A host picture:
+     * once per picture held.
+     */
+    static uint64_t seen;
     static uint16_t hist[CP_OPD_ZONES][256];
     static uint32_t pixels[CP_OPD_ZONES];
     static uint8_t luma[CP_SCENE_H / CP_OPD_STEP + 1][CP_SCENE_W / CP_OPD_STEP + 1];
@@ -8777,7 +8899,10 @@ static void cp_opd_job(void)
         return;
     }
     base = le32_to_cpu(base);
-    if (!pixels[0]) {
+    if (!pixels[0] || seen != cp_scene_seq) {
+        seen = cp_scene_seq;
+        memset(hist, 0, sizeof(hist));
+        memset(pixels, 0, sizeof(pixels));
         cp_scene_exposed = false;
         for (unsigned y = 0; y < CP_SCENE_H; y += CP_OPD_STEP) {
             for (unsigned x = 0; x < CP_SCENE_W; x += CP_OPD_STEP) {
@@ -9047,7 +9172,7 @@ static const char *cp_cev_dma(const uint32_t *regs, bool write, bool yc)
     cp_scene_expose(0, CP_DGAIN_LIVE);
     for (uint32_t y = 0; y < p.lines; y++) {
         unsigned sy = cp_scene_isp_y(y, p.lines);
-        unsigned kind = cp_scene_row(sy) << 8 | cp_scene_row(sy + 1);
+        unsigned kind = cp_scene_row(sy) << 16 | cp_scene_row(sy + 1);
 
         /* buf still holds the row before; one of the same kind is equal (host time only) */
         for (uint32_t x = y && kind == was ? p.lb : 0; x < p.lb; x += yc ? 2 : 1) {
@@ -9571,7 +9696,7 @@ static void cp_cev_port_end(CpCev *m, unsigned i)
     }
     /* the W0 ports of DSTLV0/1 (ch76, ch80) write the live view frame */
     yc = addr == 0xF3C91380ULL || addr == 0xF3D91380ULL;
-    cp_scene_frame = m->frames;
+    cp_scene_take(m->frames);
     why = cp_cev_dma(w, cp_cev_port[i].write, yc);
     if (why) {
         if (!cp_cev_dma_refused[i]) {
@@ -9823,7 +9948,7 @@ static const char *cp_rc_link10(const uint32_t *wr, const uint32_t *sc, unsigned
     for (uint32_t y = 0, was = 0; y < dh; y++) {
         uint8_t *line = dst + (size_t)y * out.lb;
         unsigned sy = cp_scene_isp_y(y, dh);
-        unsigned kind = cp_scene_row(sy) << 8 | cp_scene_row(sy + 1);
+        unsigned kind = cp_scene_row(sy) << 16 | cp_scene_row(sy + 1);
 
         if (y && kind == was) {
             memcpy(line, line - out.lb, out.lb);
@@ -9916,7 +10041,7 @@ static void cp_rec_fill(uint64_t addr, uint32_t n)
         }
         cp_scene_expose(0, CP_DGAIN_MOVIE);
         sy = cp_scene_isp_y(y, 2160);
-        k = 1ULL << 32 | cp_scene_row(sy) << 8 | cp_scene_row(sy + 1);
+        k = 1ULL << 32 | cp_scene_row(sy) << 16 | cp_scene_row(sy + 1);
         if (key[h] != k || at[h] != qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
             for (uint32_t j = 0; j < n / 5 * 4; j += 2) {
                 uint32_t x = h * (n / 5 * 4) + j;
@@ -12442,6 +12567,9 @@ static void cp_still_end(void)
 {
     if (cp_still_busy & 1) {
         cp_zpd_frame(true);
+    }
+    if (cp_scene_file) {
+        cp_scene_load();        /* the picture of this readout, for every strip of it */
     }
     for (unsigned n = 0; n < 2; n++) {
         uint32_t *w = cp_still_port(cp_still_w0[n]), *w1 = cp_still_port(cp_still_w1[n]);
@@ -15592,6 +15720,7 @@ static void sony_a6700_cp_init(MachineState *machine)
     a6700_parallel_time = cp_parallel_time;   /* plan AF: before the vCPUs are created */
     a6700_models_apply(OBJECT(machine));    /* P-004 E1: models=none before the defaults resolve */
     cp_defon_resolve(SONY_A6700_CP_MACHINE(machine));
+    cp_scene_open();            /* a missing or wrong cp-scene-file ends the start */
     sony_a6700_cp_init_body(machine);
 }
 
@@ -17672,6 +17801,17 @@ static bool cp_get_pc_sample(Object *obj, Error **errp)
 static void cp_set_pc_sample(Object *obj, bool value, Error **errp)
 {
     SONY_A6700_CP_MACHINE(obj)->pc_sample = value;
+}
+
+static char *cp_get_scene_file(Object *obj, Error **errp)
+{
+    return g_strdup(cp_scene_path ? cp_scene_path : "");
+}
+
+static void cp_set_scene_file(Object *obj, const char *value, Error **errp)
+{
+    g_free(cp_scene_path);
+    cp_scene_path = g_strdup(value);
 }
 
 static char *cp_get_ospi_flash_image(Object *obj, Error **errp)
@@ -19953,6 +20093,10 @@ static void sony_a6700_cp_class_init(ObjectClass *oc, A6700_CLASS_DATA *data)
     object_class_property_set_description(oc, "cp-pc-sample",
                                           "[diagnostic] E9358 log only: print the PC, LR, SP and the 16 bytes at PC "
                                           "of each CPU every 0.5 s of guest time; default: off");
+    object_class_property_add_str(oc, "cp-scene-file", cp_get_scene_file, cp_set_scene_file);
+    object_class_property_set_description(oc, "cp-scene-file",
+                                          "[param] File with host pictures that the simulated sensor looks at "
+                                          "(format: scene-webcam.swift; default: empty, the test pattern)");
     object_class_property_add_str(oc, "cp-ospi-flash-image", cp_get_ospi_flash_image,
                                   cp_set_ospi_flash_image);
     object_class_property_set_description(oc, "cp-ospi-flash-image",
