@@ -8702,10 +8702,13 @@ static unsigned cp_scene_row(unsigned y)
  * it is still read from the CP's own variable.
  * (Static: IDT createParam copies it from its input parameters, byte +0x9D, into its job record (0x2F3226); no
  * write of it towards the unit was found there.  Whether the unit's sums depend on it is open.)
+ * [O] The CP keeps one address list per result slot (0x15B4998, 0x15B4A48; distance 0xA000).
+ * [I] The unit fills the block of both, like the zones.
  * CP_OPD_GAIN is a stand-in that holds for firmware v2.00 only (a fixed CP RAM address); 0 there means no result.
  */
-#define CP_OPD_EC_BLOCK     0x4F28      /* from the output area base */
-#define CP_OPD_AREAS        0x5C8A      /* from the output area base */
+#define CP_OPD_SLOT         0xA000      /* two result slots: zones, EC block and rectangles repeat at this distance */
+#define CP_OPD_EC_BLOCK     0x4F28      /* from the slot */
+#define CP_OPD_AREAS        0x5C8A      /* from the slot */
 #define CP_OPD_GAIN         0x015B4B98
 #define CP_OPD_NAREAS       8
 #define CP_OPD_PLANE        6
@@ -8716,13 +8719,13 @@ static unsigned cp_scene_row(unsigned y)
 #define CP_OPD_STEP         8           /* [A] sub-sampling of the sensor picture */
 
 /* The eight area sums of the EC result block (see above): sum = level x (pixels / 4) / gain, level = the area's B. */
-static void cp_opd_areas(uint32_t base, uint8_t luma[][CP_SCENE_W / CP_OPD_STEP + 1])
+static void cp_opd_areas(uint32_t slot, uint8_t luma[][CP_SCENE_W / CP_OPD_STEP + 1])
 {
     uint32_t sums[CP_OPD_NAREAS] = { 0 };
     uint16_t rect[CP_OPD_NAREAS][4];
     uint8_t gain;
 
-    if (address_space_read(&address_space_memory, base + CP_OPD_AREAS, MEMTXATTRS_UNSPECIFIED, rect, sizeof(rect)) !=
+    if (address_space_read(&address_space_memory, slot + CP_OPD_AREAS, MEMTXATTRS_UNSPECIFIED, rect, sizeof(rect)) !=
         MEMTX_OK ||
         address_space_read(&address_space_memory, CP_OPD_GAIN, MEMTXATTRS_UNSPECIFIED, &gain, 1) != MEMTX_OK ||
         !gain) {
@@ -8754,7 +8757,7 @@ static void cp_opd_areas(uint32_t base, uint8_t luma[][CP_SCENE_W / CP_OPD_STEP 
     for (unsigned k = 0; k < CP_OPD_NAREAS; k++) {
         sums[k] = cpu_to_le32(sums[k]);
     }
-    address_space_write(&address_space_memory, base + CP_OPD_EC_BLOCK + 0x10, MEMTXATTRS_UNSPECIFIED, sums,
+    address_space_write(&address_space_memory, slot + CP_OPD_EC_BLOCK + 0x10, MEMTXATTRS_UNSPECIFIED, sums,
                         sizeof(sums));
 }
 
@@ -8810,8 +8813,8 @@ static void cp_opd_job(void)
     for (unsigned n = 0; n < 2; n++) {
         address_space_write(&address_space_memory, base + slot[n], MEMTXATTRS_UNSPECIFIED, buf, sizeof(buf));
         address_space_write(&address_space_memory, stat[n], MEMTXATTRS_UNSPECIFIED, &ok, 4);
+        cp_opd_areas(base + n * CP_OPD_SLOT, luma);
     }
-    cp_opd_areas(base, luma);
 }
 
 /*
