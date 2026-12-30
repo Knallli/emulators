@@ -9825,6 +9825,19 @@ static const char *cp_rc_link10(const uint32_t *wr, const uint32_t *sc, unsigned
     return cp_aic_lines_rw(&out, dst, true);
 }
 
+/* n pixels of the compressed 10-bit YC of the movie plane, in our layout (cp_rc_link10 [A]), to two bytes per pixel. */
+static void cp_rc_yc4to8(const uint8_t *in, uint8_t *out, uint32_t pixels)
+{
+    for (uint32_t x = 0; x + 4 <= pixels; x += 4, in += 5, out += 8) {
+        for (unsigned i = 0; i < 4; i++) {
+            int c = 128 + ((int)(in[i] & 0xF) - 8) * 128 / 7;    /* inverse of cp_yc4_pack() */
+
+            out[2 * i] = MIN(MAX(c, 0), 255);
+            out[2 * i + 1] = (in[i] >> 4) * 17;
+        }
+    }
+}
+
 static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const uint32_t *sc, const uint32_t *kwk)
 {
     g_autofree uint8_t *src = NULL, *dst = NULL, *a = NULL, *b = NULL;
@@ -9841,7 +9854,14 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
     uint32_t outw = framed ? kwk[0x1C / 4] >> 16 : sc[0x2C / 4] >> 16;
     bool deep = in.lb == (sc[0x28 / 4] >> 16) / 2 * 5 && out.lb == outw / 2 * 5;
 
-    sw = deep ? in.lb / 5 * 2 : in.lb / 2, sh = in.lines, dw = deep ? out.lb / 5 * 2 : out.lb / 2, dh = out.lines;
+    /*
+     * [O size] a source line of 1.25 bytes per pixel into two bytes per pixel: the movie thumbnail, 3840 x 2160 to
+     * 1280 x 720, from a picture of the video plane's compressed YC [I]
+     */
+    bool plane = in.lb == (sc[0x28 / 4] >> 16) / 4 * 5 && out.lb == outw * 2;
+
+    sw = deep ? in.lb / 5 * 2 : plane ? in.lb / 5 * 4 : in.lb / 2, sh = in.lines;
+    dw = deep ? out.lb / 5 * 2 : out.lb / 2, dh = out.lines;
     fw = dw, fh = dh;
     if (framed) {
         dw = sc[0x2C / 4] >> 16, dh = sc[0x2C / 4] & 0xFFFF;
@@ -9873,6 +9893,12 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
             cp_rc_10to8(src + (size_t)y * in.lb, a + (size_t)y * sw * 2, sw);
         }
     }
+    if (plane) {
+        a = g_malloc((size_t)sw * 2 * sh);
+        for (uint32_t y = 0; y < sh; y++) {
+            cp_rc_yc4to8(src + (size_t)y * in.lb, a + (size_t)y * sw * 2, sw);
+        }
+    }
     if (deep) {
         pic = b = g_malloc((size_t)fw * 2 * fh);
         pitch = fw * 2;
@@ -9890,7 +9916,7 @@ static const char *cp_rc_resize(const uint32_t *rd, const uint32_t *wr, const ui
             }
         }
     }
-    a6700_rc_scale(deep ? a : src, deep ? sw * 2 : in.lb, sw, sh, pic + (size_t)y0 * pitch + 2 * x0, pitch, dw, dh,
+    a6700_rc_scale(a ? a : src, a ? sw * 2 : in.lb, sw, sh, pic + (size_t)y0 * pitch + 2 * x0, pitch, dw, dh,
                    hstep, vstep);
     if (deep) {
         for (uint32_t y = 0; y < fh; y++) {
