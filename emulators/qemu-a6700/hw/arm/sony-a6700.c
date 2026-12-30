@@ -222,7 +222,7 @@ static DeviceState *a6700_create_pl330(MemoryRegion *dma, DeviceState *gic, hwad
     unsigned i;
 
     /*
-     * E9441 opt-in (machine property pl330-dmaend-flush, default off): DMAEND discards the
+     * E9441 (machine property pl330-dmaend-flush, default on): DMAEND discards the
      * channel's leftover MFIFO data as the DMA-330 TRM specifies, instead of QEMU's stall.
      * dma330.ko's LDEC input program over-reads its tail burst (504 bytes loaded, 384
      * stored, E9441), which locks QEMU's channel up at DMAEND.

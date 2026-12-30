@@ -22,7 +22,7 @@ EDITS = [
     (
         "    uint16_t data_buffer_dep;\n",
         "    uint16_t data_buffer_dep;\n"
-        "    bool dmaend_flush;          /* E9441 opt-in: DMAEND flushes the MFIFO (TRM) */\n",
+        "    bool dmaend_flush;          /* E9441: DMAEND and a DMAMOV to DAR flush the channel's MFIFO data (TRM) */\n",
     ),
     (
         "        if (pl330_fifo_has_tag(&s->fifo, ch->tag) ||",
@@ -79,14 +79,47 @@ EDITS2 = [
 ]
 
 
+# Third step (own marker): a DMAMOV to DAR ends the channel's destination stream.  ARM DMA-330 programmer's
+# text ("Updates that affect the destination address", repeated in AMD UG585) [W]: the DMAC halts the thread,
+# completes the channel's outstanding reads and writes (as DMARMB + DMAWMB), discards the channel's residual
+# MFIFO data, and resumes.  dma330.ko over-reads one 128-byte burst per copied item and relies on this: kept,
+# the residue fills the 4096-byte MFIFO after 32 items and the channel locks up (W/lpcm.md Part 4).  The text
+# names a changed destination byte lane as the trigger; the driver's items are contiguous, so applying it for
+# every DAR move is an inference [I].  Behind the same flag; the CP's controller keeps it off.
+MARK3 = "a6700 DMAMOV DAR"
+EDITS3 = [
+    (
+        "    case 2:\n"
+        "        ch->dst = im;\n"
+        "        break;\n",
+        "    case 2:\n"
+        "        /* a6700 DMAMOV DAR (E9441 flag): complete the channel's reads and writes, then drop its MFIFO residue. */\n"
+        "        if (ch->parent->dmaend_flush && !ch->is_manager) {\n"
+        "            PL330State *s = ch->parent;\n"
+        "\n"
+        "            if (pl330_queue_find_insn(&s->read_queue, ch->tag, false) ||\n"
+        "                pl330_queue_find_insn(&s->write_queue, ch->tag, false)) {\n"
+        "                ch->state = pl330_chan_at_barrier;\n"
+        "                ch->stall = 1;\n"
+        "                return;\n"
+        "            }\n"
+        "            ch->state = pl330_chan_executing;\n"
+        "            a6700_pl330_fifo_drop_tag(&s->fifo, ch->tag);\n"
+        "        }\n"
+        "        ch->dst = im;\n"
+        "        break;\n",
+    ),
+]
+
+
 def main():
     path = sys.argv[1] + "/hw/dma/pl330.c"
     with open(path, encoding="utf-8") as handle:
         text = handle.read()
-    if MARK in text and MARK2 in text:
+    if MARK in text and MARK2 in text and MARK3 in text:
         print(path + " already patched (dmaend flush)")
         return
-    edits = ([] if MARK in text else EDITS) + ([] if MARK2 in text else EDITS2)
+    edits = ([] if MARK in text else EDITS) + ([] if MARK2 in text else EDITS2) + ([] if MARK3 in text else EDITS3)
     for old, new in edits:
         if text.count(old) != 1:
             sys.exit("unexpected layout, not patched: " + old.strip())

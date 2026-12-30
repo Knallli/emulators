@@ -3,19 +3,17 @@ From: a6700 <a6700@invalid>
 Date: Mon, 14 Dec 2026 00:00:00 +0000
 Subject: [PATCH 03/19] a6700 patch pl330_dmaend
 
+DMAEND and a DMAMOV to DAR flush the channel MFIFO data (flag x-a6700-dmaend-flush).
 ---
- hw/dma/pl330.c | 27 +++++++++++++++++++++++++--
- 1 file changed, 25 insertions(+), 2 deletions(-)
-
 diff --git a/hw/dma/pl330.c b/hw/dma/pl330.c
-index 85f8dda..c967a62 100644
+index 85f8dda..c734a74 100644
 --- a/hw/dma/pl330.c
 +++ b/hw/dma/pl330.c
 @@ -252,6 +252,7 @@ struct PL330State {
      uint8_t rd_cap;
      uint8_t rd_q_dep;
      uint16_t data_buffer_dep;
-+    bool dmaend_flush;          /* E9441 opt-in: DMAEND flushes the MFIFO (TRM) */
++    bool dmaend_flush;          /* E9441: DMAEND and a DMAMOV to DAR flush the channel's MFIFO data (TRM) */
  
      PL330Chan manager;
      PL330Chan *chan;
@@ -65,7 +63,27 @@ index 85f8dda..c967a62 100644
      pl330_queue_remove_tagged(&s->read_queue, ch->tag);
      pl330_queue_remove_tagged(&s->write_queue, ch->tag);
      ch->state = pl330_chan_stopped;
-@@ -1679,6 +1701,7 @@ static const Property pl330_properties[] = {
+@@ -851,6 +873,19 @@ static void pl330_dmamov(PL330Chan *ch, uint8_t opcode, uint8_t *args, int len)
+         ch->control = im;
+         break;
+     case 2:
++        /* a6700 DMAMOV DAR (E9441 flag): complete the channel's reads and writes, then drop its MFIFO residue. */
++        if (ch->parent->dmaend_flush && !ch->is_manager) {
++            PL330State *s = ch->parent;
++
++            if (pl330_queue_find_insn(&s->read_queue, ch->tag, false) ||
++                pl330_queue_find_insn(&s->write_queue, ch->tag, false)) {
++                ch->state = pl330_chan_at_barrier;
++                ch->stall = 1;
++                return;
++            }
++            ch->state = pl330_chan_executing;
++            a6700_pl330_fifo_drop_tag(&s->fifo, ch->tag);
++        }
+         ch->dst = im;
+         break;
+     default:
+@@ -1679,6 +1714,7 @@ static const Property pl330_properties[] = {
      DEFINE_PROP_UINT8("rd_cap", PL330State, rd_cap, 8),
      DEFINE_PROP_UINT8("rd_q_dep", PL330State, rd_q_dep, 16),
      DEFINE_PROP_UINT16("data_buffer_dep", PL330State, data_buffer_dep, 256),
@@ -73,3 +91,5 @@ index 85f8dda..c967a62 100644
  
      DEFINE_PROP_LINK("memory", PL330State, mem_mr,
                       TYPE_MEMORY_REGION, MemoryRegion *),
+-- 
+2.0
