@@ -39,13 +39,12 @@
 #define FOCUS_MAX         0x1980
 #define FOCUS_MID         0x1680
 #define FOCUS_DEPTH       20
+#define FOCUS_SPEED       8       /* [A] position units per sensor frame of one unit of the scan speed */
 #define FOCUS_STEP        0x30      /* [A] drive per V (moves to a position) */
 /*
- * The scan of 0x1F moves by its lead-in per sensor frame [I]: the CP starts the scan at its position minus (or plus)
- * code x depth / 2 (0x9C293C), shifts the command for the lens lag with the same product (0x9B5E98) and accepts
- * record spacings up to it plus one depth (0x9B0DCE), so that product is the spacing it expects between two records.
- * The speed word of the item carries the code times the CP's factor; its unit is not used here.  The unit
- * of time is the sensor frame, not the lens V [I, undecided].
+ * The scan of 0x1F moves at the speed of its command (byte +3 bits 0..5) per sensor frame.  [O] the CP starts a
+ * short scan at its position minus (or plus) speed code x depth / 2 (0x9C293C); a full-range scan starts at a limit.
+ * FOCUS_SPEED gives about that spacing at the common speed [A].  The unit of time is the sensor frame [I].
  */
 
 typedef struct A6700LensProto {
@@ -54,8 +53,7 @@ typedef struct A6700LensProto {
     uint16_t av, focus;
     uint16_t target[2];         /* of the running scan drive */
     uint8_t drive;              /* target being approached + 1; 4: the speed drive of 0x3C; 0: at rest */
-    uint16_t step;              /* units per sensor frame of the scan leg: the command's lead-in */
-    uint16_t unit;              /* position units per sensor frame of one speed unit, of the last scan; 0: none yet */
+    uint16_t step;              /* units per sensor frame of the scan leg */
     int16_t speed;              /* of 0x3C, signed, in 1/16 speed units */
     uint8_t phase;              /* of the scan leg, in per-V block 0x43: 1 first V, 2 running, 3 last */
     uint8_t owed, owed_id;      /* replies due when the drive ends, and their item */
@@ -172,13 +170,10 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
 
             p->target[0] = tx[up ? 6 : 4] | tx[up ? 7 : 5] << 8;
             p->target[1] = tx[up ? 4 : 6] | tx[up ? 5 : 7] << 8;
-            p->step = abs((int)p->focus - (int)p->target[0]);
+            p->step = (tx[3] & 0x3f) * FOCUS_SPEED;
             for (int i = 0; i < 2; i++) {       /* the lead-in may reach past a limit */
                 p->target[i] = p->target[i] < FOCUS_MIN ? FOCUS_MIN :
                                p->target[i] > FOCUS_MAX ? FOCUS_MAX : p->target[i];
-            }
-            if (tx[3] & 0x3f) {
-                p->unit = p->step / (tx[3] & 0x3f);
             }
             p->drive = 1;
             p->owed++;
@@ -205,17 +200,19 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
         return 1;
     case 0x3C:
         /*
-         * [O] the drive by speed the CP steers with after a scan (0xA409F4, sent from 0x9C2AD6): +0 bits 0..1 mode 1,
-         * bits 2..3 a sequence, +1 signed speed, negative towards lower positions; the CP says "in focus" when it
-         * orders the move to the peak and checks no lens state (0x3BEAE8).  The speed is 16 x the speed word of 0x1F
-         * [I, 0xA2EE5A].  [A] it runs until speed 0, a stop or another drive, at the position units per speed unit of
-         * the last scan (the focus depth before one).
+         * [O] the speed command the CP steers with during and after a scan (0xA409F4, sent from 0x9C2AD6): +0 bits
+         * 0..1 mode 1, bits 2..3 a sequence, +1 signed speed, negative towards lower positions, 16 x the speed of
+         * 0x1F [I, 0xA2EE5A and the sent values]; the CP says "in focus" when it orders the move and checks no lens
+         * state (0x3BEAE8).  [I] during a scan it changes the scan's speed, else the lens runs until speed 0, a stop
+         * or another drive.
          */
         p->speed = tx[1] | tx[2] << 8;
-        if (p->speed) {
-            p->drive = 4;
-        } else if (p->drive == 4) {
+        if (!p->speed) {
             p->drive = 0;
+        } else if (p->drive == 1 || p->drive == 2) {
+            p->step = abs(p->speed) * FOCUS_SPEED / 16;
+        } else {
+            p->drive = 4;
         }
         memset(out, 0, 3);
         return 3;
@@ -244,7 +241,7 @@ static inline void a6700_lens_drive(A6700LensProto *p, bool frame)
         return;
     }
     if (leg == 4) {
-        d = frame ? p->speed * (p->unit ? p->unit : FOCUS_DEPTH) / 16 : 0;
+        d = frame ? p->speed * FOCUS_SPEED / 16 : 0;
         d += p->focus;
         p->focus = d < FOCUS_MIN ? FOCUS_MIN : d > FOCUS_MAX ? FOCUS_MAX : d;
         p->phase = 0;
