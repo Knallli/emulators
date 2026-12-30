@@ -28,16 +28,17 @@
  *  type 0x0e = init done (22ead8, "IMOLA_INIT_DONE"; the SM then creates the channel).  The driver's
  *  indexes start over at bit 31.
  *
- * Every command the driver can send (25 codes) is answered "done" [I].  These two events are the only ones
- * the model posts: there is no encoded data, so no picture, stream or log ever comes back [U].  A code
- * outside the list gets no reply (the firmware's error codes are not decoded [U]) and one log line.
- * A real encoder would take the commands here and post its "done" messages into the event rings.
+ * Every command the driver can send (25 codes) is answered "done" [I]; 0x0f hands out channel ids 1..7 and 0x13 reports one free
+ * command buffer for an open channel.  Events are queued with a guest time and posted into the ring of the mailbox the
+ * command came on.  A code outside the list gets no reply (the firmware's error codes are not decoded [U]) and one log
+ * line.  Without an encoder behind the commands no picture, stream or log comes back [U].
  */
 #include "qemu/osdep.h"
 #include "../arm/a6700-qemu-compat.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
+#include "qemu/rcu.h"
 #include "exec/memory.h"
 #include "exec/address-spaces.h"
 #include "hw/irq.h"
@@ -58,11 +59,27 @@
 #define IMOLA_MSG_INIT_DONE 0x0e
 #define IMOLA_REPLY_DONE 0x80000000u   /* [I] any nonzero word whose low 16 bits are 0 */
 
+#define IMOLA_CMD_CREATE 0x0f
+#define IMOLA_CMD_REMOVE 0x10
+#define IMOLA_CMD_AVAIL  0x13
+#define IMOLA_REPLY_ERR  0x00000001u   /* [A] low 16 bits nonzero = error; the codes are not decoded [U] */
+#define IMOLA_AVAIL      1             /* [A] free command buffers: 1..255 pass both checks of the driver (124a8b8, 124d514) */
+#define IMOLA_QUEUE      16
+
+typedef struct {
+    uint64_t due;
+    uint8_t mbox;
+    uint8_t msg[IMOLA_MSG_SIZE];
+} ImolaEvent;
+
 typedef struct {
     MemoryRegion core, mbox;
     qemu_irq irq;
-    QEMUTimer *boot, *init;
-    uint32_t next_msg;             /* channel 0's event index, from 0 after bit 31 */
+    QEMUTimer *boot, *post;
+    uint8_t next_msg[IMOLA_CHANNELS];   /* the event index of each mailbox, from 0 after bit 31 */
+    uint8_t ch_used;                    /* encoder channel ids 1..7 in use (bit = id) */
+    ImolaEvent queue[IMOLA_QUEUE];      /* events waiting for their guest time, in order */
+    unsigned queued;
     uint32_t core_regs[0x2000 / 4];
     uint32_t mbox_regs[0x1000 / 4];
     bool irq_level;
@@ -92,7 +109,7 @@ static void imola_booted(void *opaque)
 {
     A6700Imola *s = opaque;
 
-    s->next_msg = 0;
+    memset(s->next_msg, 0, sizeof(s->next_msg));
     s->mbox_regs[0x60 / 4] |= IMOLA_EV_RUNS;
     imola_update_irq(s);
 }
@@ -102,22 +119,81 @@ static uint32_t imola_ldl(uint32_t addr)
     return address_space_ldl_le(&address_space_memory, IMOLA_DRAM + addr, MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
-static void imola_init_done(void *opaque)
+static bool imola_ram_ok(uint32_t addr, size_t len)
 {
-    A6700Imola *s = opaque;
-    uint32_t header = s->core_regs[0x90 / 4] + IMOLA_HEADER;
-    uint32_t slots = imola_ldl(header + 0x18) >> 16;
-    uint8_t msg[IMOLA_MSG_SIZE] = { [2] = IMOLA_MSG_INIT_DONE };
-    uint8_t index = s->next_msg++;
+    hwaddr xlat, l = len;
+    MemoryRegion *mr;
 
-    if (index >= slots) {
-        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: event index %u beyond the ring of %u\n", index, slots);
+    if (!len || (uint64_t)addr + len > 0x100000000ULL) {
+        return false;
+    }
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(&address_space_memory, IMOLA_DRAM + addr, &xlat, &l, true, MEMTXATTRS_UNSPECIFIED);
+    return memory_region_is_ram(mr) && !memory_region_is_rom(mr) && l >= len;
+}
+
+/* The message goes into the event ring of its mailbox; the flags name the newest index (the driver reads all new ones). */
+static void imola_post(A6700Imola *s, int mbox, const uint8_t *msg)
+{
+    uint32_t header = s->core_regs[0x90 / 4] + IMOLA_HEADER;
+    uint32_t slots = MIN(imola_ldl(header + 0x18) >> 16, 256u);
+    uint32_t ring = imola_ldl(header + 0x20 + 8 * mbox);
+    uint8_t index = s->next_msg[mbox];
+
+    if (index >= slots || !imola_ram_ok(ring + index * IMOLA_MSG_SIZE, IMOLA_MSG_SIZE)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: no room for event %u of mailbox %d (%u slots)\n", index, mbox, slots);
         return;
     }
-    address_space_write(&address_space_memory, IMOLA_DRAM + imola_ldl(header + 0x20) + index * IMOLA_MSG_SIZE,
-                        MEMTXATTRS_UNSPECIFIED, msg, sizeof(msg));
-    s->mbox_regs[0x60 / 4] = IMOLA_EV_RING | index;
+    address_space_write(&address_space_memory, IMOLA_DRAM + ring + index * IMOLA_MSG_SIZE, MEMTXATTRS_UNSPECIFIED,
+                        msg, IMOLA_MSG_SIZE);
+    /* [A] the ring wraps at its slot count (the driver's read index is a byte, so 256 slots are expected [I]) */
+    s->next_msg[mbox] = index + 1 >= slots ? 0 : index + 1;
+    s->mbox_regs[0x60 / 4 + mbox] = (s->mbox_regs[0x60 / 4 + mbox] & IMOLA_EV_RUNS) | IMOLA_EV_RING | index;
     imola_update_irq(s);
+}
+
+static void imola_post_due(void *opaque)
+{
+    A6700Imola *s = opaque;
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    unsigned n = 0;
+
+    while (n < s->queued && s->queue[n].due <= now) {
+        imola_post(s, s->queue[n].mbox, s->queue[n].msg);
+        n++;
+    }
+    s->queued -= n;
+    memmove(s->queue, s->queue + n, s->queued * sizeof(s->queue[0]));
+    if (s->queued) {
+        timer_mod(s->post, s->queue[0].due);
+    }
+}
+
+/* An event for the mailbox `mbox`, to appear `delay` ns from now (never before an earlier one). */
+static void imola_queue(A6700Imola *s, int mbox, const uint8_t *msg, uint64_t delay)
+{
+    uint64_t due = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay;
+
+    if (s->queued == IMOLA_QUEUE) {
+        qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: event queue full, event of mailbox %d lost\n", mbox);
+        return;
+    }
+    if (s->queued && s->queue[s->queued - 1].due > due) {
+        due = s->queue[s->queued - 1].due;
+    }
+    s->queue[s->queued].due = due;
+    s->queue[s->queued].mbox = mbox;
+    memcpy(s->queue[s->queued].msg, msg, IMOLA_MSG_SIZE);
+    if (!s->queued++) {
+        timer_mod(s->post, due);
+    }
+}
+
+static void imola_init_done(A6700Imola *s)
+{
+    uint8_t msg[IMOLA_MSG_SIZE] = { [2] = IMOLA_MSG_INIT_DONE };
+
+    imola_queue(s, 0, msg, IMOLA_INIT_NS);
 }
 
 static bool imola_known(uint8_t code)
@@ -131,6 +207,7 @@ static void imola_command(A6700Imola *s, int ch)
     uint32_t area = s->core_regs[0x90 / 4] + IMOLA_HEADER;
     uint32_t buf = imola_ldl(area + 0x1c + 8 * ch);
     uint8_t cmd[0x24] = { 0 };
+    uint32_t reply;
 
     address_space_read(&address_space_memory, IMOLA_DRAM + buf, MEMTXATTRS_UNSPECIFIED, cmd, sizeof(cmd));
     if (s->logged < 64) {
@@ -146,14 +223,36 @@ static void imola_command(A6700Imola *s, int ch)
         qemu_log_mask(LOG_UNIMP, "a6700-imola: unknown command 0x%02x on channel %d, no reply\n", cmd[1], ch);
         return;
     }
-    s->mbox_regs[0x40 / 4 + ch] = IMOLA_REPLY_DONE;
+    reply = IMOLA_REPLY_DONE;
     if (cmd[1] == IMOLA_CMD_INIT && ch == 0) {
-        timer_mod(s->init, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + IMOLA_INIT_NS);
+        imola_init_done(s);
     } else if (cmd[1] == IMOLA_CMD_EXIT && ch == 0) {
         /* The driver writes no reset after "exit", but its next boot wants the core held (268460): [I] */
         s->core_regs[0x80 / 4] = 1;
-        timer_del(s->init);
+        s->ch_used = 0;
+        s->queued = 0;
+        timer_del(s->post);
+    } else if (cmd[1] == IMOLA_CMD_CREATE) {
+        /* [O] the reply carries the channel id in bits 23..16 (269450); the lowest free of 1..7 [A] */
+        unsigned id = 1;
+
+        while (id < IMOLA_CHANNELS && (s->ch_used & (1u << id))) {
+            id++;
+        }
+        if (id == IMOLA_CHANNELS) {
+            qemu_log_mask(LOG_GUEST_ERROR, "a6700-imola: create channel: all 7 ids in use\n");
+            reply = IMOLA_REPLY_ERR;
+        } else {
+            s->ch_used |= 1u << id;
+            reply = id << 16;
+        }
+    } else if (cmd[1] == IMOLA_CMD_REMOVE) {
+        s->ch_used &= ~(1u << (cmd[8] & 7));
+    } else if (cmd[1] == IMOLA_CMD_AVAIL) {
+        /* [O] low byte = free command buffers, bit 17 = status (12233e4); a channel that is not open is an error */
+        reply = IMOLA_REPLY_DONE | ((s->ch_used >> (cmd[8] & 7)) & 1 ? IMOLA_AVAIL : 1u << 17);
     }
+    s->mbox_regs[0x40 / 4 + ch] = reply;
 }
 
 static uint64_t imola_core_read(void *opaque, hwaddr off, unsigned size)
@@ -175,7 +274,9 @@ static void imola_core_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         memset(&s->mbox_regs[0x40 / 4], 0, IMOLA_CHANNELS * 4);
         memset(&s->mbox_regs[0x60 / 4], 0, IMOLA_CHANNELS * 4);
         timer_del(s->boot);
-        timer_del(s->init);
+        timer_del(s->post);
+        s->ch_used = 0;
+        s->queued = 0;
         imola_update_irq(s);
     } else if (off == 0x80 && (old & 1)) {
         timer_mod(s->boot, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + IMOLA_BOOT_NS);
@@ -240,7 +341,7 @@ void a6700_imola_create(MemoryRegion *sysmem, qemu_irq irq)
     s->irq = irq;
     s->core_regs[0x80 / 4] = 1;     /* held until the AP releases it */
     s->boot = a6700_ckpt_timer_new(QEMU_CLOCK_VIRTUAL, imola_booted, s);
-    s->init = a6700_ckpt_timer_new(QEMU_CLOCK_VIRTUAL, imola_init_done, s);
+    s->post = a6700_ckpt_timer_new(QEMU_CLOCK_VIRTUAL, imola_post_due, s);
     memory_region_init_io(&s->core, NULL, &imola_core_ops, s, "a6700-imola-core", sizeof(s->core_regs));
     memory_region_add_subregion(sysmem, 0xF3800000, &s->core);
     memory_region_init_io(&s->mbox, NULL, &imola_mbox_ops, s, "a6700-imola-mbox", sizeof(s->mbox_regs));
