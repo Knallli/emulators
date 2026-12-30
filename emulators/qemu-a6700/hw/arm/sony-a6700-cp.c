@@ -61,9 +61,9 @@
 #include "target/arm/internals.h"
 #include "target/arm/arm-powerctl.h"
 #include "target/arm/multiprocessing.h"
-#include "qemu/a6700-spin.h"
 #include "a6700-ckpt.h"    /* state sections and arena of the boot checkpoint: after the QEMU headers */
 #include "a6700-layout.h"     /* before any header that calls vmstate_register() */
+#include "qemu/a6700-spin.h"
 #include "a6700-timebase.h"
 #include "a6700-runctl.h"
 #include "a6700-uart-tap.h"
