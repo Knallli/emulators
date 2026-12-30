@@ -25859,7 +25859,27 @@ static void sony_a6700_init(MachineState *machine)
     memory_region_init_alias(dram_lo, NULL, "a6700.dma-view-lo", machine->ram, 0, lo_size);
     memory_region_add_subregion_overlap(dma, 0, dram_lo, 1);
 
-    a6700_create_pl330(dma, gic, 0xF1056000ULL, 0x50,
+    /*
+     * 32-bit 0xF8000000..0xFBFFFFFF is the crypt-eMMC window only for its users, the eMMC SDHCI and DMA330 #1 (UDIF
+     * channels 8..15: emmc.ko takes channel 15, the boot loader's window reads run there too) [O]. For every other
+     * master it is DRAM: libmpr copies on DMA330 #0 (channels 3..6) into a bounce buffer at 0xfb8e7000 and reads it
+     * back from DRAM [O]; no program of #0 uses the window [O]. How the bus tells them apart is [I].
+     */
+    MemoryRegion *dma_ram = g_new(MemoryRegion, 1);
+    MemoryRegion *dma_ram_base = g_new(MemoryRegion, 1);
+
+    memory_region_init(dma_ram, NULL, "a6700.dma-view-ram", 1ULL << 40);
+    memory_region_init_alias(dma_ram_base, NULL, "a6700.dma-view-ram-all", dma, 0, 1ULL << 40);
+    memory_region_add_subregion_overlap(dma_ram, 0, dma_ram_base, 0);
+    if (memory_region_size(machine->ram) >= A6700_CRYPT_WINDOW_BASE + A6700_CRYPT_WINDOW_SIZE) {
+        MemoryRegion *under = g_new(MemoryRegion, 1);
+
+        memory_region_init_alias(under, NULL, "a6700.dma-view-ram-window", machine->ram,
+                                 A6700_CRYPT_WINDOW_BASE, A6700_CRYPT_WINDOW_SIZE);
+        memory_region_add_subregion_overlap(dma_ram, A6700_CRYPT_WINDOW_BASE, under, 1);
+    }
+
+    a6700_create_pl330(dma_ram, gic, 0xF1056000ULL, 0x50,
                        ms->pl330_abort_line ? 0x70 : 0x50, ms->pl330_dmaend_flush);
     pl330_1 = a6700_create_pl330(dma, gic, 0xF1057000ULL, 0x71,
                                  ms->pl330_abort_line ? 0x91 : 0x71, ms->pl330_dmaend_flush);
@@ -25876,7 +25896,7 @@ static void sony_a6700_init(MachineState *machine)
         DeviceState *ldev = qdev_new("a6700-ldec");
         SysBusDevice *ldec = SYS_BUS_DEVICE(ldev);
 
-        object_property_set_link(OBJECT(ldev), "dma", OBJECT(dma), &error_fatal);
+        object_property_set_link(OBJECT(ldev), "dma", OBJECT(dma_ram), &error_fatal);
         sysbus_realize_and_unref(ldec, &error_fatal);
         sysbus_mmio_map_overlap(ldec, 0, 0xF1055000ULL, 1);
         sysbus_mmio_map_overlap(ldec, 1, 0xFC000000ULL, 1);
@@ -26058,7 +26078,7 @@ static void sony_a6700_init(MachineState *machine)
                    (a6700_sd_card_uhs == ON_OFF_AUTO_AUTO && di2 &&
                     blk_getlength(blk_by_legacy_dinfo(di2)) > 32 * GiB);
 
-        object_property_set_link(OBJECT(sd2), "dma", OBJECT(dma), &error_fatal);
+        object_property_set_link(OBJECT(sd2), "dma", OBJECT(dma_ram), &error_fatal);
         qdev_prop_set_uint8(sd2, "sd-spec-version", 3);
         /* UHS-I: SDR50, SDR104, DDR50 (capabilities bits 32..34) and a writable Host Control 2 [A] */
         qdev_prop_set_uint64(sd2, "capareg", 0x156CC8B0 | (uhs ? 7ULL << 32 : 0));
@@ -26101,7 +26121,7 @@ static void sony_a6700_init(MachineState *machine)
          */
         DeviceState *host = qdev_new("generic-sdhci");
 
-        object_property_set_link(OBJECT(host), "dma", OBJECT(dma), &error_fatal);
+        object_property_set_link(OBJECT(host), "dma", OBJECT(dma_ram), &error_fatal);
         qdev_prop_set_uint8(host, "sd-spec-version", 3);
         qdev_prop_set_uint64(host, "capareg", 0x156CC8B0);
         qdev_prop_set_bit(host, "adma64-16byte", true);
