@@ -3604,6 +3604,8 @@ static void cp_prc_frame_end(void)
                                              * 59.94 Hz ticks (e9647 note) */
 #define CP_MTG_HOLD_NS          1000000LL   /* [A] pulse width, bell precedent */
 
+static void cp_vphs_recv_event(int64_t now);
+
 typedef struct CpMtgRecv {
     uint32_t *pipe_r;           /* cp-pipe storage words (keep) */
     qemu_irq irq;               /* GIC input line 219 (keep) */
@@ -3674,6 +3676,7 @@ static void cp_mtg_tick(void *opaque)
     }
     *cnt = (*cnt & 0xFF000000u) | ((*cnt + 1) & 0x00FFFFFFu);
     m->ticks++;
+    cp_vphs_recv_event(now);
     qemu_set_irq(m->irq, 1);
     timer_mod(m->lower_timer, now + hold);
     if (m->ticks <= 8 || m->ticks % 100 == 0) {
@@ -3916,6 +3919,7 @@ static void cp_audio_fc_create(MemoryRegion *sysmem, int priority)
 #define CP_RTG_NCH              10
 #define CP_VPHS_IN_NTSC         24
 #define CP_VPHS_IN_PAL          25
+#define CP_VPHS_IN_RECV         20          /* [O] sys-event 5, event 0x54 */
 
 typedef struct CpVphSync {
     uint32_t *pipe_r;           /* cp-pipe storage words (keep) */
@@ -4082,6 +4086,23 @@ static uint32_t cp_vphs_set_status(CpVphSync *m, uint32_t in, int64_t now)
     }
     cp_vphs_update_lines(m);
     return hit;
+}
+
+/*
+ * The RECV tick as an event-router input (cp-vph-u2-compare latch, default on).
+ *   [O] sys-event 5 (RECV tick) is registered as unit 2 channel 3, event 0x54 = input 20 (router record
+ *       0x16E7038, run int-due-1f mmio: +0x40+4*3 = 0x14, input control +0x60+4*20 = 1, enable +0x10 bit 3).
+ *   [O] VDF_SysEventNotifyIsr (0x1E396C) stores the capture latch of that channel as the FRC reference of
+ *       the class-5 time base (record +0x14, 0x16E71CC), and the frame time converter (0x6EE00E) computes
+ *       count = base + (capture FRC + 200 - reference) / 33366.  Real CP RAM holds a 2 MHz FRC value there.
+ *   [I] hence the RECV tick latches the 2 MHz counter into channel 3 like every other unit-2 input; without
+ *       it the reference is 0 and the frame time stamps (and the dues on the AP) are 2 x counter 7 + 28.
+ */
+static void cp_vphs_recv_event(int64_t now)
+{
+    if (cp_vphs && cp_vphu2) {
+        cp_vphs_set_status(cp_vphs, CP_VPHS_IN_RECV, now);
+    }
 }
 
 /* One sync pulse on event input @in of unit 2. */
