@@ -9423,7 +9423,7 @@ static void cp_cev_set(CpRegs *r, hwaddr word, hwaddr enable, uint32_t bit)
  */
 #define CP_FOPD_RESULT      0xF3581000ULL
 #define CP_FOPD_PIXELS      0x1000
-#define CP_FOPD_DEPTH       32.0    /* [A] lens codes: 16 of the CP's depth units (D = 2 codes) */
+#define CP_FOPD_DEPTH       100.0   /* [A] lens codes: about one record step of a scan (a6700-lens-proto.h) */
 #define CP_FOPD_FLOOR       0.05    /* [A] share of the peak left far from the scene */
 static const char cp_fopd_kind[] =
     "vvcbzcvczsvcvcsszcvcssvcvcssvzvcvvcvcssvvvcvvcvcssvvvcvvcvcssvcvcssvcvcsszzvcssv"

@@ -15,7 +15,7 @@
  * (0xA75C22).  [I] the lens takes it from the CP's last per-V frame, plus one.
  * Aperture code [O]: 0x1000 + 256 * Av; the CP turns it into the F-number with the index
  * (code * 3 - 0x2F7F) >> 8 into the table of 10 * F-number at 0xEAA63A (0x8AE72E).
- * [A] the optical values (35 mm, F2.8..F22) and every field sent as zero.
+ * [A] the optical values (35 mm, F2.8..F22, focus range and depth) and every field sent as zero.
  */
 #ifndef A6700_LENS_PROTO_H
 #define A6700_LENS_PROTO_H
@@ -30,20 +30,21 @@
 #define AV_F22            0x1900
 #define FOCAL_01MM        350
 /*
- * [A] The focus range: 263 depth units of the CP's own depth 2 (our item 0x08/0x09 are zero, so the CP falls back to
- * 2), centred on the start position.  [O] the real lens in the 2026-12-13 dump spans 1053 units at depth 4 = 263
- * depth units; the CP rates the room towards the limit in depth units (0x9C243E: below 20 slow, below 160 medium,
- * else fast speed class), so a range of the real count gives the real lens's medium class and its speed code.
+ * [A] The focus range in the lens's own position units, and the focus depth in the same units, both our own round
+ * values for one plausible lens.  [O] the CP takes the depth from per-V block 0x42 word 0 and doubles it
+ * (0x135D18); its scan depth D is that value times a speed factor of 2 (0x39F130), times a ratio of two F-numbers,
+ * and it plans the scan's record spacing as speed code x D / 2.  Without a depth D is 2 and a scan creeps.
  */
-#define FOCUS_MIN         0x1579
-#define FOCUS_MAX         0x1787
+#define FOCUS_MIN         0x1380
+#define FOCUS_MAX         0x1980
 #define FOCUS_MID         0x1680
+#define FOCUS_DEPTH       20
 #define FOCUS_STEP        0x30      /* [A] drive per V (moves to a position) */
 /*
  * The scan of 0x1F moves by its lead-in per sensor frame [I]: the CP starts the scan at its position minus (or plus)
  * code x depth / 2 (0x9C293C), shifts the command for the lens lag with the same product (0x9B5E98) and accepts
  * record spacings up to it plus one depth (0x9B0DCE), so that product is the spacing it expects between two records.
- * The speed word of the item carries the code in the lens's own unit, which the model does not know [U].  The unit
+ * The speed word of the item carries the code times the CP's factor; its unit is not used here.  The unit
  * of time is the sensor frame, not the lens V [I, undecided].
  */
 
@@ -53,7 +54,7 @@ typedef struct A6700LensProto {
     uint16_t av, focus;
     uint16_t target[2];         /* of the running scan drive */
     uint8_t drive;              /* target being approached + 1; 0: at rest */
-    uint8_t step;               /* units per sensor frame of the scan leg: the command's lead-in */
+    uint16_t step;              /* units per sensor frame of the scan leg: the command's lead-in */
     uint8_t phase;              /* of the scan leg, in per-V block 0x43: 1 first V, 2 running, 3 last */
     uint8_t owed, owed_id;      /* replies due when the drive ends, and their item */
     uint8_t cmd_type, cmd_seq;  /* of the last command frame with a drive */
@@ -170,6 +171,10 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
             p->target[0] = tx[up ? 6 : 4] | tx[up ? 7 : 5] << 8;
             p->target[1] = tx[up ? 4 : 6] | tx[up ? 5 : 7] << 8;
             p->step = abs((int)p->focus - (int)p->target[0]);
+            for (int i = 0; i < 2; i++) {       /* the lead-in may reach past a limit */
+                p->target[i] = p->target[i] < FOCUS_MIN ? FOCUS_MIN :
+                               p->target[i] > FOCUS_MAX ? FOCUS_MAX : p->target[i];
+            }
             p->drive = 1;
             p->owed++;
             p->owed_id = id;
@@ -285,6 +290,10 @@ static void lens_block(const A6700LensProto *s, unsigned bit, uint8_t *p)
         lens_put16(p + 5, FOCUS_MIN);
         lens_put16(p + 7, FOCUS_MAX);
         lens_put16(p + 9, s->focus);
+        break;
+    case 0x42:                  /* [O] +0 the focus depth; +7 a focus position [I] */
+        lens_put16(p + 0, FOCUS_DEPTH);
+        lens_put16(p + 7, s->focus);
         break;
     case 0x47:                  /* aperture limits */
         lens_put16(p + 0, AV_F2_8);
