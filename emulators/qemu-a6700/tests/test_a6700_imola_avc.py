@@ -85,9 +85,9 @@ int main(int argc, char **argv)
     }
     n = imola_hevc_headers(&h, buf, cap);
     fwrite(buf, 1, n, stdout);
-    n = imola_hevc_slice(&h, true, 0, buf, cap);
+    n = imola_hevc_slice(&h, true, 0, 0, buf, cap);
     fwrite(buf, 1, n, stdout);
-    n = imola_hevc_slice(&h, false, 1, buf, cap);
+    n = imola_hevc_slice(&h, false, 1, 0, buf, cap);
     fwrite(buf, 1, n, stdout);
     return 0;
 }

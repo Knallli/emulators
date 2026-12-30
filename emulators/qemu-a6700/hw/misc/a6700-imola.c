@@ -98,6 +98,8 @@ typedef struct {
     ImolaHevc hevc;
     uint32_t pts_step;                  /* 90 kHz ticks per picture */
     uint32_t period;                    /* an IDR every this many pictures, 0 = the first only [A] */
+    bool reorder;                       /* HEVC with M > 1: decode order differs from display order */
+    uint32_t prev_poc;                  /* display position of the unit decoded before */
     uint64_t pts0;
     uint32_t es_wp, pic, since_idr, idr_count;
 } ImolaCh;
@@ -344,6 +346,7 @@ static uint32_t imola_enc_start(A6700Imola *s, int mbox, const uint8_t *cmd)
         c->period = lduw_le_p(cp + 0x1c) ? lduw_le_p(cp + 0x1c) : lduw_le_p(cp + 0x1a);
     }
     c->pts0 = ((uint64_t)(uint32_t)ldl_le_p(cp + 4) << 32 | (uint32_t)ldl_le_p(cp + 8)) ?: 90000;
+    c->reorder = c->stream == IMOLA_CODEC_HEVC && cp[0x18] > 1;
     c->es_wp = c->pic = c->since_idr = c->idr_count = 0;
     c->started = true;
     c->seq = cmd[9];
@@ -361,8 +364,9 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
     ImolaCh *c = &s->ch[id & 7];
     uint8_t *au = NULL, info[IMOLA_NAL_INFO] = { 0 };
     size_t slice_cap, head = 0, slice = 0, a_head, a_slice;
+    unsigned pos, disp;
     uint32_t wp;
-    uint64_t pts;
+    uint64_t pts, dts;
     bool idr, hevc;
 
     if (!imola_ch_open(s, id) || !c->started || (uint64_t)c->es_base + c->es_size > 0x100000000ULL ||
@@ -375,11 +379,19 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
     hevc = c->stream == IMOLA_CODEC_HEVC;
     slice_cap = hevc ? imola_hevc_slice_max(&c->hevc) : imola_avc_slice_max(&c->avc);
     au = g_malloc(IMOLA_HEVC_HEADERS_MAX + slice_cap);
+    pos = idr ? 0 : c->since_idr + 1;
+    disp = pos;
+    if (c->reorder && pos) {
+        /* [A] the camera orders M = 4 and its writer skips two frames: pairs swapped (1 2 -> 2 1), DTS two frames early.
+         * The last unit of a GOP or of the clip has no partner and keeps its place, so no display time stays empty. */
+        disp = !(pos & 1) ? pos - 1 : stop || (c->period && pos + 1 >= c->period) ? pos : pos + 1;
+    }
     if (hevc) {
         if (idr) {
             head = imola_hevc_headers(&c->hevc, au, IMOLA_HEVC_HEADERS_MAX);
         }
-        slice = imola_hevc_slice(&c->hevc, idr, idr ? 0 : c->since_idr + 1, au + head, slice_cap);
+        slice = imola_hevc_slice(&c->hevc, idr, disp, c->prev_poc, au + head, slice_cap);
+        c->prev_poc = disp;
     } else {
         if (idr) {
             head = imola_avc_headers(&c->avc, au, IMOLA_AVC_HEADERS_MAX);
@@ -425,15 +437,16 @@ static uint32_t imola_enc_picture(A6700Imola *s, int mbox, const uint8_t *cmd)
     }
 
     /* [I] the record is the 6400's access unit record moved by 0x10 (2.3 of sw/recording.md): PTS, DTS, ids, flags */
-    pts = c->pts0 + (uint64_t)c->pic * c->pts_step;
+    dts = c->pts0 + (uint64_t)c->pic * c->pts_step - (c->reorder ? 2ULL * c->pts_step : 0);
+    pts = c->pts0 + (uint64_t)(c->pic - pos + disp) * c->pts_step;
     stl_le_p(info + 0, head ? wp : 0);
     stl_le_p(info + 4, head);
     stl_le_p(info + 8, wp + a_head);
     stl_le_p(info + 0xc, slice);
     stl_le_p(info + 0x18, pts >> 32);
     stl_le_p(info + 0x1c, pts);
-    stl_le_p(info + 0x20, pts >> 32);   /* no B pictures: DTS = PTS [A] */
-    stl_le_p(info + 0x24, pts);
+    stl_le_p(info + 0x20, dts >> 32);
+    stl_le_p(info + 0x24, dts);
     info[0x39] = info[0x3d] = idr;      /* SPS / PPS id 0, one each with an IDR */
     info[0x35] = hevc && idr;           /* [I] the third id / count pair (0x34): the VPS of HEVC; no AVC unit has one */
     stw_le_p(info + 0x40, (idr ? (c->pic ? 1 : 3) : ((2 << 3) | 4)) | (stop ? 0x40 : 0));

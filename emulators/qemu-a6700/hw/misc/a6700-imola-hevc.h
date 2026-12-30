@@ -103,8 +103,8 @@ static inline size_t imola_hevc_headers(const ImolaHevc *h, uint8_t *dst, size_t
     imola_bw_bits(&w, 0xffff, 16);
     imola_hevc_ptl(&w, h);
     imola_bw_bits(&w, 1, 1);                    /* sub-layer ordering info present */
-    imola_bw_ue(&w, 1);                         /* max_dec_pic_buffering - 1 */
-    imola_bw_ue(&w, 0);                         /* no reorder */
+    imola_bw_ue(&w, 4);                         /* max_dec_pic_buffering - 1 */
+    imola_bw_ue(&w, 2);                         /* reorder pictures: the camera's M = 4 GOP */
     imola_bw_ue(&w, 0);                         /* no latency limit */
     imola_bw_bits(&w, 0, 6);                    /* max layer id */
     imola_bw_ue(&w, 0);                         /* one layer set */
@@ -145,8 +145,8 @@ static inline size_t imola_hevc_headers(const ImolaHevc *h, uint8_t *dst, size_t
     imola_bw_ue(&w, h->depth - 8);
     imola_bw_ue(&w, 4);                         /* 8 bit POC lsb */
     imola_bw_bits(&w, 1, 1);                    /* sub-layer ordering info present */
-    imola_bw_ue(&w, 1);
-    imola_bw_ue(&w, 0);
+    imola_bw_ue(&w, 4);                         /* as the VPS */
+    imola_bw_ue(&w, 2);
     imola_bw_ue(&w, 0);
     imola_bw_ue(&w, 0);                         /* minimum CB 8 */
     imola_bw_ue(&w, 3);                         /* maximum CB 64 */
@@ -356,10 +356,10 @@ static inline size_t imola_hevc_slice_max(const ImolaHevc *h)
 }
 
 /*
- * One slice NAL.  IDR: all-intra picture; else poc (pictures since the IDR, mod 256) and an all-skip picture.  The size,
- * 0 if dst is too small.
+ * One slice NAL.  IDR: all-intra picture; else poc (display position since the IDR, mod 256) and an all-skip picture
+ * that copies the picture decoded before it, at POC prev.  The size, 0 if dst is too small.
  */
-static inline size_t imola_hevc_slice(const ImolaHevc *h, bool idr, unsigned poc, uint8_t *dst, size_t cap)
+static inline size_t imola_hevc_slice(const ImolaHevc *h, bool idr, unsigned poc, unsigned prev, uint8_t *dst, size_t cap)
 {
     unsigned cx = imola_hevc_ctbs_w(h), cy = imola_hevc_ctbs_h(h);
     size_t n = imola_hevc_slice_max(h) / 2;
@@ -378,7 +378,12 @@ static inline size_t imola_hevc_slice(const ImolaHevc *h, bool idr, unsigned poc
     imola_bw_ue(&w, idr ? 2 : 1);               /* I / P */
     if (!idr) {
         imola_bw_bits(&w, poc & 255, 8);
-        imola_bw_bits(&w, 1, 1);                /* the SPS's reference picture set (no index bits) */
+        imola_bw_bits(&w, 0, 1);                /* an own reference picture set: */
+        imola_bw_bits(&w, 0, 1);                /*   not predicted from the SPS's */
+        imola_bw_ue(&w, prev < poc);            /*   one before or one after */
+        imola_bw_ue(&w, prev > poc);
+        imola_bw_ue(&w, (prev < poc ? poc - prev : prev - poc) - 1);
+        imola_bw_bits(&w, 1, 1);                /*   used */
         imola_bw_bits(&w, 0, 1);                /* default reference count */
         imola_bw_ue(&w, 4);                     /* one merge candidate */
     }
