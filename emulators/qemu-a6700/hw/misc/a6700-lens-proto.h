@@ -138,7 +138,9 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
     /*
      * [O] reply item lengths from the CP's table (0x11D4E0E, third column, with the id byte).
      * 0x1F, the scan drive (built at 0xA2ECF2): flags, sequence, two more flag bytes, then two focus
-     * positions (u16), then speed bytes [U].  [I] drive to the first and on to the second.  0x1C (no
+     * positions (u16), then speed bytes [U].  [I] drive to the scan's start and on to its end
+     * (0x9C293C: flags 2 = from just above the current position down to the lower limit, flags 6 = from
+     * just below it up to the upper limit; 0x9C243E rates the speed by the room towards that limit).  0x1C (no
      * payload) stops it.  [I] 0x1D moves to the position in its first two bytes and is answered
      * the same way ([O] sent after a scan).  0x1E is only acknowledged [U].
      * [O] the CP takes the reply to 0x1F as the end of the scan (0x3DE7D0 sets 0x1A6201F), and
@@ -146,8 +148,12 @@ static int lens_item(A6700LensProto *p, uint8_t id, const uint8_t *tx, uint8_t *
      */
     case 0x1F:
         if ((tx[0] & 3) == 2) {
-            p->target[0] = tx[4] | tx[5] << 8;
-            p->target[1] = tx[6] | tx[7] << 8;
+            /* [I] bit 2 = scan upward: fields are (upper, lower); the scan starts at the lower and
+             * ends at the upper.  Without it the scan starts at the first and runs down to the second. */
+            bool up = tx[0] & 4;
+
+            p->target[0] = tx[up ? 6 : 4] | tx[up ? 7 : 5] << 8;
+            p->target[1] = tx[up ? 4 : 6] | tx[up ? 5 : 7] << 8;
             p->drive = 1;
             p->owed++;
             p->owed_id = id;
